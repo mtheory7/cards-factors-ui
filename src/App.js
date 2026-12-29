@@ -1,25 +1,1548 @@
-import logo from './logo.svg';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import './App.css';
 
-function App() {
+/* =========================================================================
+   Constants & Deck Helpers
+   ========================================================================= */
+
+const SUITS = ['S', 'H', 'D', 'C'];
+const SUIT_SYMBOL = { S: '♠', H: '♥', D: '♦', C: '♣' };
+const SUIT_NAME = { S: 'Spades', H: 'Hearts', D: 'Diamonds', C: 'Clubs' };
+const STORAGE_KEY_STANDARD = 'factors_solitaire_stats_standard_v1';
+const STORAGE_KEY_HARD = 'factors_solitaire_stats_hard_v1';
+const DEFAULT_STATS = { played: 0, wins: 0, streak: 0, maxStreak: 0, bestLeft: null };
+
+function rankChar(rank) {
+  if (rank === 1) return 'A';
+  if (rank === 11) return 'J';
+  if (rank === 12) return 'Q';
+  if (rank === 13) return 'K';
+  return String(rank);
+}
+
+function isWildRank(rank) {
+  return rank === 1 || rank >= 11;
+}
+
+function isRedSuit(suit) {
+  return suit === 'H' || suit === 'D';
+}
+
+function rankToByte(rank) {
+  return isWildRank(rank) ? 0 : rank;
+}
+
+function byteToKeyChar(b) {
+  if (b === 0) return 'W';
+  if (b === 10) return 'T';
+  return String(b);
+}
+
+function formatCardText(card) {
+  return `${card.char}${SUIT_SYMBOL[card.suit]}`;
+}
+
+/* =========================================================================
+   Deterministic PRNG & Dealing
+   ========================================================================= */
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hashStringSeed(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function getLocalDateKey() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function randomSeed() {
+  return (Math.floor(Math.random() * 0xffffffff) ^ Date.now()) >>> 0;
+}
+
+function buildShuffledPiles(seed) {
+  const deck = [];
+  for (const suit of SUITS) {
+    for (let rank = 1; rank <= 13; rank++) {
+      deck.push({
+        id: `${rank}${suit}`,
+        rank,
+        suit,
+        char: rankChar(rank),
+        byte: rankToByte(rank),
+      });
+    }
+  }
+  const rng = mulberry32(seed);
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = deck[i];
+    deck[i] = deck[j];
+    deck[j] = tmp;
+  }
+  // Index 0 = front (playable card); Index 12 = deepest buried card.
+  return [
+    deck.slice(0, 13),
+    deck.slice(13, 26),
+    deck.slice(26, 39),
+    deck.slice(39, 52),
+  ];
+}
+
+/* =========================================================================
+   Core Game Engine (mirrors Game.java / FastGameState.java)
+   ========================================================================= */
+
+function sweepState(rawPiles, rawWilds, rawCompleted) {
+  const piles = rawPiles.map((p) => p.slice());
+  const wildCards = rawWilds.slice();
+  const completedCards = rawCompleted.slice();
+  const collectedWilds = [];
+  const autoClearedSevens = [];
+
+  for (let p = 0; p < 4; p++) {
+    while (piles[p].length > 0) {
+      const front = piles[p][0];
+      if (isWildRank(front.rank)) {
+        wildCards.push(piles[p].shift());
+        collectedWilds.push(front);
+      } else if (front.rank === 7) {
+        completedCards.push(piles[p].shift());
+        autoClearedSevens.push(front);
+      } else {
+        break;
+      }
+    }
+  }
+
+  return { piles, wildCards, completedCards, collectedWilds, autoClearedSevens };
+}
+
+function createInitialState(seed, hardMode, dealType = 'random', label = null) {
+  const rawPiles = buildShuffledPiles(seed);
+  const swept = sweepState(rawPiles, [], []);
+  const sweptBits = [];
+  if (swept.collectedWilds.length > 0) {
+    sweptBits.push(`Collected ${swept.collectedWilds.map(formatCardText).join(', ')}`);
+  }
+  if (swept.autoClearedSevens.length > 0) {
+    sweptBits.push(`Auto-cleared ${swept.autoClearedSevens.map(formatCardText).join(', ')}`);
+  }
+  const initialNotice =
+    sweptBits.length > 0
+      ? `Initial sweep: ${sweptBits.join(' · ')}.`
+      : 'Initial deal ready — no exposed Wilds or 7s.';
+
+  return {
+    seed,
+    dealType,
+    dealLabel: label || `#${seed.toString(16).toUpperCase().slice(-6).padStart(6, '0')}`,
+    hardMode,
+    piles: swept.piles,
+    wildCards: swept.wildCards,
+    completedCards: swept.completedCards,
+    turn: 0,
+    lastNotice: initialNotice,
+    history: [],
+  };
+}
+
+function enumerateMoves(piles, wildCards, hardMode) {
+  const available = [];
+  for (let p = 0; p < 4; p++) {
+    if (piles[p].length > 0) {
+      available.push({ pileIndex: p, card: piles[p][0] });
+    }
+  }
+  const byRank = (r) => available.filter((x) => x.card.rank === r);
+  const wildCount = wildCards.length;
+  const moves = [];
+  const seen = new Set();
+
+  const pushMove = (targetRank, items, wildsUsed, tag) => {
+    let pileMask = 0;
+    for (const item of items) pileMask |= 1 << item.pileIndex;
+    const key = `${pileMask}:${wildsUsed}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    moves.push({
+      id: key,
+      targetRank,
+      pileMask,
+      pileIndices: items.map((x) => x.pileIndex),
+      cards: items.map((x) => x.card),
+      wildsUsed,
+      wildCardsUsed: wildCards.slice(0, wildsUsed),
+      tag,
+    });
+  };
+
+  const twos = byRank(2);
+  const threes = byRank(3);
+  const fours = byRank(4);
+  const fives = byRank(5);
+  const sixes = byRank(6);
+  const eights = byRank(8);
+  const nines = byRank(9);
+  const tens = byRank(10);
+
+  // Primes played solo
+  for (const x of twos) pushMove(2, [x], 0, 'Solo');
+  for (const x of threes) pushMove(3, [x], 0, 'Solo');
+  for (const x of fives) pushMove(5, [x], 0, 'Solo');
+
+  // 4
+  for (const x of fours) {
+    if (hardMode) {
+      if (wildCount >= 2) pushMove(4, [x], 2, '2 Wilds');
+      if (wildCount >= 1) {
+        for (const t of twos) pushMove(4, [x, t], 1, 'Wild');
+      }
+      for (let i = 0; i < twos.length; i++) {
+        for (let j = i + 1; j < twos.length; j++) {
+          pushMove(4, [x, twos[i], twos[j]], 0, '2×2');
+        }
+      }
+    } else {
+      if (wildCount >= 1) pushMove(4, [x], 1, 'Wild');
+      for (const t of twos) pushMove(4, [x, t], 0, 'Pair');
+    }
+  }
+
+  // 9
+  for (const x of nines) {
+    if (hardMode) {
+      if (wildCount >= 2) pushMove(9, [x], 2, '2 Wilds');
+      if (wildCount >= 1) {
+        for (const th of threes) pushMove(9, [x, th], 1, 'Wild');
+      }
+      for (let i = 0; i < threes.length; i++) {
+        for (let j = i + 1; j < threes.length; j++) {
+          pushMove(9, [x, threes[i], threes[j]], 0, '3×3');
+        }
+      }
+    } else {
+      if (wildCount >= 1) pushMove(9, [x], 1, 'Wild');
+      for (const th of threes) pushMove(9, [x, th], 0, 'Pair');
+    }
+  }
+
+  // 6
+  for (const x of sixes) {
+    if (wildCount >= 2) pushMove(6, [x], 2, '2 Wilds');
+    if (wildCount >= 1) {
+      for (const t of twos) pushMove(6, [x, t], 1, 'Wild');
+      for (const th of threes) pushMove(6, [x, th], 1, 'Wild');
+    }
+    for (const t of twos) {
+      for (const th of threes) {
+        pushMove(6, [x, t, th], 0, '2×3');
+      }
+    }
+  }
+
+  // 8 (includes 8 + 2 + 2 + 2)
+  for (const x of eights) {
+    if (wildCount >= 2) pushMove(8, [x], 2, '2 Wilds');
+    if (wildCount >= 1) {
+      for (const t of twos) pushMove(8, [x, t], 1, 'Wild');
+      for (const f of fours) pushMove(8, [x, f], 1, 'Wild');
+    }
+    for (const t of twos) {
+      for (const f of fours) {
+        pushMove(8, [x, t, f], 0, '2×4');
+      }
+    }
+    for (let i = 0; i < twos.length; i++) {
+      for (let j = i + 1; j < twos.length; j++) {
+        for (let k = j + 1; k < twos.length; k++) {
+          pushMove(8, [x, twos[i], twos[j], twos[k]], 0, 'Triple-2');
+        }
+      }
+    }
+  }
+
+  // 10
+  for (const x of tens) {
+    if (wildCount >= 2) pushMove(10, [x], 2, '2 Wilds');
+    if (wildCount >= 1) {
+      for (const t of twos) pushMove(10, [x, t], 1, 'Wild');
+      for (const fv of fives) pushMove(10, [x, fv], 1, 'Wild');
+    }
+    for (const t of twos) {
+      for (const fv of fives) {
+        pushMove(10, [x, t, fv], 0, '2×5');
+      }
+    }
+  }
+
+  // Sort: composite targets descending (natural combos before wild combos), solo primes last
+  moves.sort((a, b) => {
+    const aSolo = a.tag === 'Solo' ? 1 : 0;
+    const bSolo = b.tag === 'Solo' ? 1 : 0;
+    if (aSolo !== bSolo) return aSolo - bSolo;
+    if (a.targetRank !== b.targetRank) return b.targetRank - a.targetRank;
+    if (a.wildsUsed !== b.wildsUsed) return a.wildsUsed - b.wildsUsed;
+    if (a.cards.length !== b.cards.length) return a.cards.length - b.cards.length;
+    return a.pileMask - b.pileMask;
+  });
+
+  return moves;
+}
+
+function applyMoveToState(state, move) {
+  const snapshot = {
+    piles: state.piles.map((p) => p.slice()),
+    wildCards: state.wildCards.slice(),
+    completedCards: state.completedCards.slice(),
+    turn: state.turn,
+    lastNotice: state.lastNotice,
+  };
+
+  const nextPiles = state.piles.map((p) => p.slice());
+  const usedCards = [];
+  for (const idx of move.pileIndices) {
+    usedCards.push(nextPiles[idx].shift());
+  }
+  const spentWilds = state.wildCards.slice(0, move.wildsUsed);
+  const remainingWilds = state.wildCards.slice(move.wildsUsed);
+  const nextCompleted = state.completedCards.concat(usedCards, spentWilds);
+
+  const swept = sweepState(nextPiles, remainingWilds, nextCompleted);
+  const playedStr = usedCards.concat(spentWilds).map(formatCardText).join(' + ');
+  const parts = [`Played ${playedStr}`];
+  if (swept.collectedWilds.length > 0) {
+    parts.push(`Wild +${swept.collectedWilds.map(formatCardText).join(', ')}`);
+  }
+  if (swept.autoClearedSevens.length > 0) {
+    parts.push(`Auto-cleared ${swept.autoClearedSevens.map(formatCardText).join(', ')}`);
+  }
+
+  return {
+    ...state,
+    piles: swept.piles,
+    wildCards: swept.wildCards,
+    completedCards: swept.completedCards,
+    turn: state.turn + 1,
+    lastNotice: parts.join(' · '),
+    history: [...state.history, snapshot],
+  };
+}
+
+function computeHelperSurplus(piles, wildReserveCount, hardMode) {
+  const c = new Int32Array(11);
+  for (let p = 0; p < 4; p++) {
+    const pile = piles[p];
+    for (let i = 0; i < pile.length; i++) {
+      c[pile[i].byte]++;
+    }
+  }
+  const totalHelpers = wildReserveCount + c[0] + c[2] + c[3] + c[5];
+  const paired4s = Math.min(c[4], c[8]);
+  const unpaired4s = c[4] - paired4s;
+  const factorPerSquare = hardMode ? 2 : 1;
+  const neededHelpers =
+    factorPerSquare * c[9] +
+    2 * c[6] +
+    2 * c[10] +
+    2 * c[8] -
+    paired4s +
+    factorPerSquare * unpaired4s;
+  return totalHelpers - neededHelpers;
+}
+
+/* =========================================================================
+   Client-Side Winnability Solver (DFS + Canonical Pruning)
+   ========================================================================= */
+
+function computeFastSurplus(bPiles, heads, wildCount, hardMode) {
+  const c = new Int32Array(11);
+  for (let p = 0; p < 4; p++) {
+    const pile = bPiles[p];
+    for (let i = heads[p]; i < pile.length; i++) {
+      c[pile[i]]++;
+    }
+  }
+  const totalHelpers = wildCount + c[0] + c[2] + c[3] + c[5];
+  const paired4s = Math.min(c[4], c[8]);
+  const unpaired4s = c[4] - paired4s;
+  const factorPerSquare = hardMode ? 2 : 1;
+  const neededHelpers =
+    factorPerSquare * c[9] +
+    2 * c[6] +
+    2 * c[10] +
+    2 * c[8] -
+    paired4s +
+    factorPerSquare * unpaired4s;
+  return totalHelpers - neededHelpers;
+}
+
+function fastSweep(bPiles, heads, wildCount) {
+  const nh = [heads[0], heads[1], heads[2], heads[3]];
+  let nw = wildCount;
+  for (let p = 0; p < 4; p++) {
+    const pile = bPiles[p];
+    while (nh[p] < pile.length) {
+      const card = pile[nh[p]];
+      if (card === 0) {
+        nw++;
+        nh[p]++;
+      } else if (card === 7) {
+        nh[p]++;
+      } else {
+        break;
+      }
+    }
+  }
+  return [nh, nw];
+}
+
+function canonicalKey(bPiles, heads, wildCount) {
+  const s = new Array(4);
+  for (let p = 0; p < 4; p++) {
+    const pile = bPiles[p];
+    let str = '';
+    for (let i = heads[p]; i < pile.length; i++) {
+      str += byteToKeyChar(pile[i]);
+    }
+    s[p] = str;
+  }
+  s.sort();
+  return `${wildCount}|${s[0]},${s[1]},${s[2]},${s[3]}`;
+}
+
+function fastEnumerateMoves(bPiles, heads, wildCount, hardMode) {
+  const rankPiles = [[], [], [], [], [], [], [], [], [], [], []];
+  for (let p = 0; p < 4; p++) {
+    if (heads[p] < bPiles[p].length) {
+      rankPiles[bPiles[p][heads[p]]].push(p);
+    }
+  }
+  const moves = [];
+  const seen = new Set();
+  const add = (mask, wu) => {
+    const k = (mask << 3) | wu;
+    if (seen.has(k)) return;
+    seen.add(k);
+    moves.push([mask, wu]);
+  };
+
+  const twos = rankPiles[2];
+  const threes = rankPiles[3];
+  const fours = rankPiles[4];
+  const fives = rankPiles[5];
+
+  for (const p of twos) add(1 << p, 0);
+  for (const p of threes) add(1 << p, 0);
+  for (const p of fives) add(1 << p, 0);
+
+  for (const p4 of fours) {
+    const b4 = 1 << p4;
+    if (hardMode) {
+      if (wildCount >= 2) add(b4, 2);
+      if (wildCount >= 1) {
+        for (const p2 of twos) add(b4 | (1 << p2), 1);
+      }
+      for (let i = 0; i < twos.length; i++) {
+        for (let j = i + 1; j < twos.length; j++) {
+          add(b4 | (1 << twos[i]) | (1 << twos[j]), 0);
+        }
+      }
+    } else {
+      if (wildCount >= 1) add(b4, 1);
+      for (const p2 of twos) add(b4 | (1 << p2), 0);
+    }
+  }
+
+  for (const p9 of rankPiles[9]) {
+    const b9 = 1 << p9;
+    if (hardMode) {
+      if (wildCount >= 2) add(b9, 2);
+      if (wildCount >= 1) {
+        for (const p3 of threes) add(b9 | (1 << p3), 1);
+      }
+      for (let i = 0; i < threes.length; i++) {
+        for (let j = i + 1; j < threes.length; j++) {
+          add(b9 | (1 << threes[i]) | (1 << threes[j]), 0);
+        }
+      }
+    } else {
+      if (wildCount >= 1) add(b9, 1);
+      for (const p3 of threes) add(b9 | (1 << p3), 0);
+    }
+  }
+
+  for (const p6 of rankPiles[6]) {
+    const b6 = 1 << p6;
+    if (wildCount >= 2) add(b6, 2);
+    if (wildCount >= 1) {
+      for (const p2 of twos) add(b6 | (1 << p2), 1);
+      for (const p3 of threes) add(b6 | (1 << p3), 1);
+    }
+    for (const p2 of twos) {
+      for (const p3 of threes) add(b6 | (1 << p2) | (1 << p3), 0);
+    }
+  }
+
+  for (const p8 of rankPiles[8]) {
+    const b8 = 1 << p8;
+    if (wildCount >= 2) add(b8, 2);
+    if (wildCount >= 1) {
+      for (const p2 of twos) add(b8 | (1 << p2), 1);
+      for (const p4 of fours) add(b8 | (1 << p4), 1);
+    }
+    for (const p2 of twos) {
+      for (const p4 of fours) add(b8 | (1 << p2) | (1 << p4), 0);
+    }
+    for (let i = 0; i < twos.length; i++) {
+      for (let j = i + 1; j < twos.length; j++) {
+        for (let k = j + 1; k < twos.length; k++) {
+          add(b8 | (1 << twos[i]) | (1 << twos[j]) | (1 << twos[k]), 0);
+        }
+      }
+    }
+  }
+
+  for (const p10 of rankPiles[10]) {
+    const b10 = 1 << p10;
+    if (wildCount >= 2) add(b10, 2);
+    if (wildCount >= 1) {
+      for (const p2 of twos) add(b10 | (1 << p2), 1);
+      for (const p5 of fives) add(b10 | (1 << p5), 1);
+    }
+    for (const p2 of twos) {
+      for (const p5 of fives) add(b10 | (1 << p2) | (1 << p5), 0);
+    }
+  }
+
+  return moves;
+}
+
+function solvePosition(piles, wildCount, hardMode, maxNodes = 200000) {
+  const bPiles = piles.map((p) => p.map((c) => c.byte));
+  const startHeads = [0, 0, 0, 0];
+  const dead = new Set();
+  let nodes = 0;
+  let hitLimit = false;
+  let firstMove = null;
+
+  function dfs(heads, wc, depth) {
+    const rem =
+      bPiles[0].length - heads[0] +
+      bPiles[1].length - heads[1] +
+      bPiles[2].length - heads[2] +
+      bPiles[3].length - heads[3];
+    if (rem === 0) return true;
+    if (computeFastSurplus(bPiles, heads, wc, hardMode) < 0) return false;
+
+    const key = canonicalKey(bPiles, heads, wc);
+    if (dead.has(key)) return false;
+
+    if (++nodes > maxNodes) {
+      hitLimit = true;
+      return false;
+    }
+
+    const rawMoves = fastEnumerateMoves(bPiles, heads, wc, hardMode);
+    if (rawMoves.length === 0) {
+      dead.add(key);
+      return false;
+    }
+
+    const candidates = [];
+    const seenChild = new Set();
+    for (let i = 0; i < rawMoves.length; i++) {
+      const [mask, wu] = rawMoves[i];
+      const nextRaw = [
+        heads[0] + (mask & 1 ? 1 : 0),
+        heads[1] + (mask & 2 ? 1 : 0),
+        heads[2] + (mask & 4 ? 1 : 0),
+        heads[3] + (mask & 8 ? 1 : 0),
+      ];
+      const [nh, nw] = fastSweep(bPiles, nextRaw, wc - wu);
+      const surplus = computeFastSurplus(bPiles, nh, nw, hardMode);
+      if (surplus < 0) continue;
+      const ck = canonicalKey(bPiles, nh, nw);
+      if (seenChild.has(ck) || dead.has(ck)) continue;
+      seenChild.add(ck);
+      const nrem =
+        bPiles[0].length - nh[0] +
+        bPiles[1].length - nh[1] +
+        bPiles[2].length - nh[2] +
+        bPiles[3].length - nh[3];
+      candidates.push({ mask, wu, nh, nw, surplus, nrem });
+    }
+
+    if (candidates.length === 0) {
+      dead.add(key);
+      return false;
+    }
+
+    candidates.sort((a, b) => {
+      if (b.surplus !== a.surplus) return b.surplus - a.surplus;
+      if (b.nw !== a.nw) return b.nw - a.nw;
+      return a.nrem - b.nrem;
+    });
+
+    for (const cand of candidates) {
+      if (dfs(cand.nh, cand.nw, depth + 1)) {
+        if (depth === 0) firstMove = { pileMask: cand.mask, wildsUsed: cand.wu };
+        return true;
+      }
+      if (hitLimit) return false;
+    }
+
+    dead.add(key);
+    return false;
+  }
+
+  const won = dfs(startHeads, wildCount, 0);
+  if (won) return { status: 'winnable', nodes, hintMove: firstMove };
+  if (hitLimit) return { status: 'inconclusive', nodes, hintMove: null };
+  return { status: 'unwinnable', nodes, hintMove: null };
+}
+
+/* =========================================================================
+   Stats Persistence
+   ========================================================================= */
+
+function loadStats(hardMode) {
+  try {
+    const raw = window.localStorage.getItem(hardMode ? STORAGE_KEY_HARD : STORAGE_KEY_STANDARD);
+    if (!raw) return { ...DEFAULT_STATS };
+    const parsed = JSON.parse(raw);
+    return { ...DEFAULT_STATS, ...parsed };
+  } catch {
+    return { ...DEFAULT_STATS };
+  }
+}
+
+function saveStats(hardMode, stats) {
+  try {
+    window.localStorage.setItem(
+      hardMode ? STORAGE_KEY_HARD : STORAGE_KEY_STANDARD,
+      JSON.stringify(stats)
+    );
+  } catch {
+    // Ignore storage errors in private mode / restricted sandboxes
+  }
+}
+
+/* =========================================================================
+   Inline SVG Icons (Zero External Dependencies)
+   ========================================================================= */
+
+function IconShuffle() {
   return (
-    <div className="App">
-      <header className="App-header">
-        <img src={logo} className="App-logo" alt="logo" />
-        <p>
-          Edit <code>src/App.js</code> and save to reload.
-        </p>
-        <a
-          className="App-link"
-          href="https://reactjs.org"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          Learn React
-        </a>
-      </header>
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <polyline points="16 3 21 3 21 8" />
+      <line x1="4" y1="20" x2="21" y2="3" />
+      <polyline points="21 16 21 21 16 21" />
+      <line x1="15" y1="15" x2="21" y2="21" />
+      <line x1="4" y1="4" x2="9" y2="9" />
+    </svg>
+  );
+}
+
+function IconSparkle() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2z" />
+    </svg>
+  );
+}
+
+function IconCalendar() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+      <line x1="16" y1="2" x2="16" y2="6" />
+      <line x1="8" y1="2" x2="8" y2="6" />
+      <line x1="3" y1="10" x2="21" y2="10" />
+    </svg>
+  );
+}
+
+function IconUndo() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <polyline points="9 14 4 9 9 4" />
+      <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+    </svg>
+  );
+}
+
+function IconRestart() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <polyline points="3 3 3 8 8 8" />
+    </svg>
+  );
+}
+
+function IconHelp() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="10" />
+      <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+      <line x1="12" y1="17" x2="12.01" y2="17" />
+    </svg>
+  );
+}
+
+function IconSearch() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="11" cy="11" r="8" />
+      <line x1="21" y1="21" x2="16.65" y2="16.65" />
+    </svg>
+  );
+}
+
+function IconClose() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="18" y1="6" x2="6" y2="18" />
+      <line x1="6" y1="6" x2="18" y2="18" />
+    </svg>
+  );
+}
+
+/* =========================================================================
+   Rules Modal Component
+   ========================================================================= */
+
+function RulesModal({ onClose, hardMode }) {
+  return (
+    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label="Factors rules">
+      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <h2>How to Play Factors</h2>
+            <p className="modal-subtitle">Clear all four piles using prime and composite factor combinations</p>
+          </div>
+          <button className="icon-btn" onClick={onClose} aria-label="Close rules">
+            <IconClose />
+          </button>
+        </div>
+
+        <div className="modal-body">
+          <div className="rules-grid">
+            <div className="rules-box">
+              <h3>Setup &amp; Automatic Sweep</h3>
+              <ul>
+                <li>A 52-card deck is dealt face-up into <strong>4 piles of 13</strong>. Suits never affect gameplay.</li>
+                <li>Only the <strong>bottom (front)</strong> card of each pile is playable; buried cards stay visible for planning.</li>
+                <li>At deal and after every move, any front <strong>A, J, Q, or K</strong> moves into your <strong>Wild Reserve</strong>, and any front <strong>7</strong> auto-clears to the Completed pile.</li>
+              </ul>
+            </div>
+            <div className="rules-box">
+              <h3>Win, Loss &amp; Surplus</h3>
+              <ul>
+                <li><strong>Win:</strong> Empty all four piles (unused Wilds in reserve still count as a win).</li>
+                <li><strong>Loss:</strong> No legal moves remain while cards are still in the piles.</li>
+                <li><strong>Helper Surplus:</strong> Starts at <strong>+4</strong>. Burning a solo prime costs 1; clearing a 4 without an 8 costs 2; using 8 + 2 + 2 + 2 spends 3. Below 0 is unwinnable.</li>
+              </ul>
+            </div>
+          </div>
+
+          <h3 className="rules-table-title">Clearing Requirements</h3>
+          <div className="rules-table-wrap">
+            <table className="rules-table">
+              <thead>
+                <tr>
+                  <th>Rank(s)</th>
+                  <th>Role</th>
+                  <th>Legal Ways to Clear</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>A, J, Q, K</strong></td>
+                  <td>Wild (16)</td>
+                  <td>Auto-collected to Wild Reserve; replaces any single factor (2, 3, 4, or 5)</td>
+                </tr>
+                <tr>
+                  <td><strong>7</strong></td>
+                  <td>Auto-Clear (4)</td>
+                  <td>Immediately moved to Completed pile when exposed</td>
+                </tr>
+                <tr>
+                  <td><strong>2, 3, 5</strong></td>
+                  <td>Prime Factor</td>
+                  <td>Alone (1 card), or spent as a factor inside a composite move</td>
+                </tr>
+                <tr>
+                  <td><strong>4</strong></td>
+                  <td>Dual-Role Composite</td>
+                  <td>4 + 2 or 4 + Wild &nbsp;<em>(or paired inside an 8 move)</em></td>
+                </tr>
+                <tr>
+                  <td><strong>9</strong></td>
+                  <td>Composite</td>
+                  <td>9 + 3 or 9 + Wild</td>
+                </tr>
+                <tr>
+                  <td><strong>6</strong></td>
+                  <td>Composite</td>
+                  <td>6 + 2 + 3, 6 + 2 + W, 6 + 3 + W, or 6 + 2W</td>
+                </tr>
+                <tr>
+                  <td><strong>8</strong></td>
+                  <td>Composite</td>
+                  <td>8 + 2 + 4, 8 + 2 + W, 8 + 4 + W, 8 + 2W, or 8 + 2 + 2 + 2</td>
+                </tr>
+                <tr>
+                  <td><strong>10</strong></td>
+                  <td>Composite</td>
+                  <td>10 + 2 + 5, 10 + 2 + W, 10 + 5 + W, or 10 + 2W</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div className={`hard-mode-callout${hardMode ? ' hard-mode-callout--active' : ''}`}>
+            <div className="hard-mode-callout__title">Optional Hard Mode</div>
+            <p>
+              In <strong>Hard Mode</strong>, <strong>4s</strong> and <strong>9s</strong> require <strong>two</strong> matching factors (or wilds) to clear: <code>4 + 2 + 2</code>, <code>4 + 2 + W</code>, <code>4 + 2W</code>, and <code>9 + 3 + 3</code>, <code>9 + 3 + W</code>, <code>9 + 2W</code>. That drops the helper surplus to <strong>0</strong> from the very first turn—only <strong>1.44%</strong> of deals are winnable (over 1 million benchmarked games).
+            </p>
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
 
-export default App;
+/* =========================================================================
+   Main Factors Application
+   ========================================================================= */
+
+export default function App() {
+  const [hardMode, setHardMode] = useState(false);
+  const [game, setGame] = useState(() => createInitialState(randomSeed(), false, 'random'));
+  const [hoveredMoveId, setHoveredMoveId] = useState(null);
+  const [pileFilter, setPileFilter] = useState(null);
+  const [solverResult, setSolverResult] = useState(null);
+  const [hintMoveId, setHintMoveId] = useState(null);
+  const [showRules, setShowRules] = useState(false);
+  const [statusToast, setStatusToast] = useState(null);
+  const [stats, setStats] = useState(() => loadStats(false));
+
+  const recordedDealKeysRef = useRef(new Set());
+
+  const moves = useMemo(
+    () => enumerateMoves(game.piles, game.wildCards, game.hardMode),
+    [game.piles, game.wildCards, game.hardMode]
+  );
+
+  const remainingCards = useMemo(
+    () => game.piles.reduce((sum, p) => sum + p.length, 0),
+    [game.piles]
+  );
+
+  const helperSurplus = useMemo(
+    () => computeHelperSurplus(game.piles, game.wildCards.length, game.hardMode),
+    [game.piles, game.wildCards.length, game.hardMode]
+  );
+
+  const isWon = remainingCards === 0;
+  const isLost = !isWon && moves.length === 0;
+
+  const filteredMoves = useMemo(() => {
+    if (pileFilter === null) return moves;
+    return moves.filter((m) => m.pileIndices.includes(pileFilter));
+  }, [moves, pileFilter]);
+
+  const activeMove = useMemo(() => {
+    if (hoveredMoveId) return moves.find((m) => m.id === hoveredMoveId) || null;
+    return null;
+  }, [hoveredMoveId, moves]);
+
+  // Load matching stats whenever mode switches
+  useEffect(() => {
+    setStats(loadStats(hardMode));
+  }, [hardMode]);
+
+  // Record finished deal outcome once per unique (mode, seed, dealType)
+  useEffect(() => {
+    if (!isWon && !isLost) return;
+    const key = `${game.hardMode ? 'H' : 'S'}:${game.dealType}:${game.seed}`;
+    if (recordedDealKeysRef.current.has(key)) return;
+    recordedDealKeysRef.current.add(key);
+
+    setStats((prev) => {
+      const next = {
+        played: prev.played + 1,
+        wins: prev.wins + (isWon ? 1 : 0),
+        streak: isWon ? prev.streak + 1 : 0,
+        maxStreak: isWon ? Math.max(prev.maxStreak, prev.streak + 1) : prev.maxStreak,
+        bestLeft: prev.bestLeft === null ? remainingCards : Math.min(prev.bestLeft, remainingCards),
+      };
+      saveStats(game.hardMode, next);
+      return next;
+    });
+  }, [isWon, isLost, game.hardMode, game.dealType, game.seed, remainingCards]);
+
+  // Auto-clear transient status banner
+  useEffect(() => {
+    if (!statusToast) return;
+    const id = window.setTimeout(() => setStatusToast(null), 3500);
+    return () => window.clearTimeout(id);
+  }, [statusToast]);
+
+  const resetTransient = () => {
+    setHoveredMoveId(null);
+    setPileFilter(null);
+    setSolverResult(null);
+    setHintMoveId(null);
+  };
+
+  const startNewDeal = useCallback(
+    (nextHard = game.hardMode) => {
+      resetTransient();
+      setHardMode(nextHard);
+      setGame(createInitialState(randomSeed(), nextHard, 'random'));
+    },
+    [game.hardMode]
+  );
+
+  const startWinnableDeal = useCallback(
+    (nextHard = game.hardMode) => {
+      resetTransient();
+      setHardMode(nextHard);
+      const maxAttempts = nextHard ? 500 : 80;
+      const nodeCap = nextHard ? 60000 : 80000;
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const seed = randomSeed();
+        const candidate = createInitialState(seed, nextHard, 'winnable');
+        if (enumerateMoves(candidate.piles, candidate.wildCards, nextHard).length === 0) continue;
+        const result = solvePosition(candidate.piles, candidate.wildCards.length, nextHard, nodeCap);
+        if (result.status === 'winnable') {
+          setGame({
+            ...candidate,
+            lastNotice: `Verified winnable deal found (${attempt} ${attempt === 1 ? 'try' : 'tries'}).`,
+          });
+          setSolverResult({ status: 'winnable', nodes: result.nodes });
+          return;
+        }
+      }
+
+      setGame(createInitialState(randomSeed(), nextHard, 'random'));
+      setStatusToast(
+        nextHard
+          ? 'No winnable Hard Mode deal hit within 500 tries — dealt a random board.'
+          : 'Dealt a fresh random board.'
+      );
+    },
+    [game.hardMode]
+  );
+
+  const startDailyDeal = useCallback(
+    (nextHard = game.hardMode) => {
+      resetTransient();
+      setHardMode(nextHard);
+      const dateKey = getLocalDateKey();
+      const seed = hashStringSeed(`factors-${dateKey}-${nextHard ? 'hard' : 'std'}`);
+      setGame(createInitialState(seed, nextHard, 'daily', `Daily ${dateKey}`));
+    },
+    [game.hardMode]
+  );
+
+  const restartCurrentDeal = useCallback(() => {
+    resetTransient();
+    setGame((prev) =>
+      createInitialState(prev.seed, prev.hardMode, prev.dealType, prev.dealLabel)
+    );
+  }, []);
+
+  const handlePlayMove = useCallback((move) => {
+    setHoveredMoveId(null);
+    setPileFilter(null);
+    setSolverResult(null);
+    setHintMoveId(null);
+    setGame((prev) => applyMoveToState(prev, move));
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setHoveredMoveId(null);
+    setPileFilter(null);
+    setSolverResult(null);
+    setHintMoveId(null);
+    setGame((prev) => {
+      if (prev.history.length === 0) return prev;
+      const last = prev.history[prev.history.length - 1];
+      return {
+        ...prev,
+        piles: last.piles,
+        wildCards: last.wildCards,
+        completedCards: last.completedCards,
+        turn: last.turn,
+        lastNotice: 'Undid last move.',
+        history: prev.history.slice(0, -1),
+      };
+    });
+  }, []);
+
+  const handleToggleMode = useCallback(() => {
+    const nextHard = !hardMode;
+    startNewDeal(nextHard);
+    setStatusToast(
+      nextHard
+        ? 'Hard Mode enabled: 4s & 9s need 2 factors (1.44% winnable).'
+        : 'Returned to standard Factors rules.'
+    );
+  }, [hardMode, startNewDeal]);
+
+  const handleCheckWinnability = useCallback(() => {
+    if (isWon) {
+      setSolverResult({ status: 'winnable', nodes: 0 });
+      return;
+    }
+    if (isLost) {
+      setSolverResult({ status: 'unwinnable', nodes: 0 });
+      return;
+    }
+    const res = solvePosition(game.piles, game.wildCards.length, game.hardMode, 200000);
+    setSolverResult({ status: res.status, nodes: res.nodes });
+    if (res.status === 'winnable' && res.hintMove) {
+      const matched = moves.find(
+        (m) => m.pileMask === res.hintMove.pileMask && m.wildsUsed === res.hintMove.wildsUsed
+      );
+      setHintMoveId(matched ? matched.id : null);
+    } else {
+      setHintMoveId(null);
+    }
+  }, [game.piles, game.wildCards.length, game.hardMode, isWon, isLost, moves]);
+
+  const handlePileClick = (pileIndex) => {
+    if (isWon || isLost) return;
+    if (game.piles[pileIndex].length === 0) return;
+    setPileFilter((prev) => (prev === pileIndex ? null : pileIndex));
+  };
+
+  // Keyboard shortcuts: 1-9 plays move, Z/U undoes, Escape closes modal / clears filter
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key === 'Escape') {
+        if (showRules) setShowRules(false);
+        else if (pileFilter !== null) setPileFilter(null);
+        return;
+      }
+      if (showRules) return;
+      if ((e.key === 'z' || e.key === 'Z' || e.key === 'u' || e.key === 'U') && game.history.length > 0) {
+        e.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (e.key >= '1' && e.key <= '9') {
+        const idx = Number(e.key) - 1;
+        if (idx < filteredMoves.length) {
+          e.preventDefault();
+          handlePlayMove(filteredMoves[idx]);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showRules, pileFilter, filteredMoves, game.history.length, handlePlayMove, handleUndo]);
+
+  const winPct = stats.played > 0 ? Math.round((stats.wins / stats.played) * 100) : 0;
+  const completedCount = game.completedCards.length;
+  const stackLayers = completedCount === 0 ? 0 : Math.min(6, Math.ceil(completedCount / 8));
+
+  return (
+    <div className="factors-app">
+      {/* Top Header & Controls */}
+      <header className="top-bar">
+        <div className="brand">
+          <div className="brand-title-row">
+            <h1>FACTORS</h1>
+            <span className="deal-chip" title="Current deal identifier">
+              {game.dealLabel}
+            </span>
+            {game.hardMode && (
+              <span className="hard-chip" title="4s and 9s require two factors (1.44% winnable over 1M games)">
+                HARD MODE · 1.44%
+              </span>
+            )}
+          </div>
+          <p className="brand-sub">52-Card Open-Information Factor Solitaire</p>
+        </div>
+
+        <div className="toolbar">
+          <button
+            className={`btn btn--toggle${hardMode ? ' btn--hard' : ''}`}
+            onClick={handleToggleMode}
+            title="Toggle optional Hard Mode (4s and 9s need 2 factors)"
+          >
+            {hardMode ? 'Hard Mode: ON' : 'Hard Mode'}
+          </button>
+          <button className="btn btn--primary" onClick={() => startNewDeal()}>
+            <IconShuffle />
+            <span>New Deal</span>
+          </button>
+          <button className="btn" onClick={() => startWinnableDeal()}>
+            <IconSparkle />
+            <span>Winnable</span>
+          </button>
+          <button className="btn" onClick={() => startDailyDeal()}>
+            <IconCalendar />
+            <span>Daily</span>
+          </button>
+          <button
+            className="btn"
+            onClick={handleUndo}
+            disabled={game.history.length === 0}
+            title="Undo last move (Z)"
+          >
+            <IconUndo />
+            <span>Undo</span>
+          </button>
+          <button className="btn" onClick={restartCurrentDeal} title="Restart this exact deal">
+            <IconRestart />
+            <span>Restart</span>
+          </button>
+          <button className="btn" onClick={() => setShowRules(true)}>
+            <IconHelp />
+            <span>Rules</span>
+          </button>
+        </div>
+      </header>
+
+      {statusToast && <div className="toast-banner">{statusToast}</div>}
+
+      {/* Main Split Workspace: Felt Tabletop (Left) + Moves Sidebar (Right) */}
+      <main className="workspace">
+        {/* LEFT: Emerald Felt Tabletop */}
+        <section className="felt-table" aria-label="Factors game board">
+          {/* Reserves Row: Stacked Wild Reserve + Face-Down Completed Pile */}
+          <div className="reserves-row">
+            {/* Wild Reserve (Slightly Stacked) */}
+            <div className="reserve-zone reserve-zone--wild">
+              <div className="reserve-header">
+                <span className="reserve-title">WILD RESERVE</span>
+                <span className="reserve-badge">{game.wildCards.length}</span>
+                <span className="reserve-meta">A, J, Q, K · auto-collected</span>
+              </div>
+              <div className="wild-stack">
+                {game.wildCards.length === 0 ? (
+                  <div className="empty-slot empty-slot--wild">Empty</div>
+                ) : (
+                  game.wildCards.map((card, idx) => {
+                    const willUse = activeMove ? idx < activeMove.wildsUsed : false;
+                    const red = isRedSuit(card.suit);
+                    return (
+                      <div
+                        key={card.id}
+                        className={`wild-card${red ? ' is-red' : ' is-black'}${willUse ? ' is-active-wild' : ''}`}
+                        style={{ zIndex: idx + 1 }}
+                        title={`${card.char} of ${SUIT_NAME[card.suit]} (Wild)`}
+                      >
+                        <div className="wild-card__corner">
+                          <span className="wild-card__rank">{card.char}</span>
+                          <span className="wild-card__suit">{SUIT_SYMBOL[card.suit]}</span>
+                        </div>
+                        <div className="wild-card__center">{SUIT_SYMBOL[card.suit]}</div>
+                        {willUse && <span className="mini-tag mini-tag--play">USE</span>}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            {/* Completed / Discard Pile (Face-Down with Live Count on Top) */}
+            <div className="reserve-zone reserve-zone--completed">
+              <div className="reserve-header">
+                <span className="reserve-title reserve-title--blue">COMPLETED</span>
+                <span className="reserve-meta">Face-down</span>
+              </div>
+              <div className="completed-stack-wrap" title={`${completedCount} cards completed (cleared moves + auto-cleared 7s)`}>
+                {completedCount === 0 ? (
+                  <div className="empty-slot empty-slot--completed">
+                    <span className="completed-count-zero">0</span>
+                    <span className="completed-sub">cards</span>
+                  </div>
+                ) : (
+                  <div className="completed-deck">
+                    {Array.from({ length: stackLayers }).map((_, layerIdx) => {
+                      const offset = (stackLayers - 1 - layerIdx) * 2.5;
+                      const isTop = layerIdx === stackLayers - 1;
+                      return (
+                        <div
+                          key={layerIdx}
+                          className={`card-back${isTop ? ' card-back--top' : ''}`}
+                          style={{
+                            transform: `translate(${offset}px, ${-offset}px)`,
+                            zIndex: layerIdx + 1,
+                          }}
+                        >
+                          {isTop && (
+                            <div className="completed-count-badge">
+                              <span className="completed-count-num">{completedCount}</span>
+                              <span className="completed-count-lbl">
+                                {completedCount === 1 ? 'card' : 'cards'}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="table-divider" />
+
+          {/* Four Visible Cascading Piles */}
+          <div className="piles-area">
+            <div className="direction-rail" aria-hidden="true">
+              <span className="direction-rail__label">BACK</span>
+              <span className="direction-rail__line" />
+              <span className="direction-rail__arrow">▼</span>
+            </div>
+
+            <div className="piles-grid">
+              {game.piles.map((pile, pIdx) => {
+                // Display back-to-front so playable front card sits at the bottom
+                const displayCards = pile.slice().reverse();
+                const isPileTargeted = activeMove ? activeMove.pileIndices.includes(pIdx) : false;
+                const isFiltered = pileFilter === pIdx;
+
+                return (
+                  <div key={pIdx} className={`pile-col${isFiltered ? ' is-filtered' : ''}`}>
+                    <div className="pile-header">
+                      <span className="pile-name">PILE {pIdx + 1}</span>
+                      <span className="pile-len">
+                        {pile.length} {pile.length === 1 ? 'card' : 'cards'}
+                      </span>
+                    </div>
+
+                    {pile.length === 0 ? (
+                      <div className="pile-cleared">
+                        <span className="pile-cleared__check">✓</span>
+                        <span>Cleared</span>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="pile-cascade">
+                          {displayCards.map((card, visualIdx) => {
+                            const isFront = visualIdx === displayCards.length - 1;
+                            const isNext = visualIdx === displayCards.length - 2;
+                            const isWild = isWildRank(card.rank);
+                            const isSeven = card.rank === 7;
+                            const red = isRedSuit(card.suit);
+                            const highlighted = isFront && isPileTargeted;
+                            const revealNext = isNext && isPileTargeted;
+
+                            const roleClass = isWild
+                              ? ' card-role--wild'
+                              : isSeven
+                                ? ' card-role--seven'
+                                : '';
+
+                            return (
+                              <div
+                                key={card.id}
+                                className={[
+                                  'pile-card',
+                                  isFront ? 'pile-card--front' : 'pile-card--strip',
+                                  red ? 'is-red' : 'is-black',
+                                  roleClass,
+                                  highlighted ? 'is-play-target' : '',
+                                  revealNext ? 'is-next-reveal' : '',
+                                  isFront && isFiltered ? 'is-filter-selected' : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' ')}
+                                style={{ zIndex: visualIdx + 1 }}
+                                onClick={isFront ? () => handlePileClick(pIdx) : undefined}
+                                title={
+                                  isFront
+                                    ? `${card.char} of ${SUIT_NAME[card.suit]} — Click to filter moves using Pile ${pIdx + 1}`
+                                    : `${card.char} of ${SUIT_NAME[card.suit]}`
+                                }
+                              >
+                                <div className="pile-card__top">
+                                  <span className="pile-card__corner">
+                                    {card.char}
+                                    {SUIT_SYMBOL[card.suit]}
+                                  </span>
+                                  {isWild ? (
+                                    <span className="role-pill role-pill--wild">W</span>
+                                  ) : isSeven ? (
+                                    <span className="role-pill role-pill--seven">AUTO</span>
+                                  ) : (
+                                    <span className="pile-card__corner-right">
+                                      {card.char}
+                                      {SUIT_SYMBOL[card.suit]}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {isFront && (
+                                  <>
+                                    <div className="pile-card__center">
+                                      {card.char}
+                                      {SUIT_SYMBOL[card.suit]}
+                                    </div>
+                                    <div className="pile-card__bottom">
+                                      {highlighted && (
+                                        <span className="mini-tag mini-tag--play">PLAY</span>
+                                      )}
+                                      <span className="pile-card__corner-br">
+                                        {card.char}
+                                        {SUIT_SYMBOL[card.suit]}
+                                      </span>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <button
+                          type="button"
+                          className={`front-badge${isFiltered ? ' is-active' : ''}`}
+                          onClick={() => handlePileClick(pIdx)}
+                        >
+                          {isFiltered ? 'FILTERED P' + (pIdx + 1) : '▲ FRONT'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Last Action / Sweep Feed */}
+          <div className="table-footer">
+            <span className="table-notice">{game.lastNotice}</span>
+            <span className="table-legend">
+              <span className="legend-dot legend-dot--wild">W</span> Wild (A/J/Q/K)
+              <span className="legend-sep">•</span>
+              <span className="legend-dot legend-dot--seven">7</span> Auto-Clear
+            </span>
+          </div>
+        </section>
+
+        {/* RIGHT: Interactive Moves & Status Sidebar */}
+        <aside className="sidebar" aria-label="Game status and available moves">
+          {/* Telemetry Strip */}
+          <div className="metrics-row">
+            <div className="metric-box">
+              <span className="metric-val">{remainingCards}</span>
+              <span className="metric-lbl">Left</span>
+            </div>
+            <div className="metric-box">
+              <span className="metric-val">{game.turn}</span>
+              <span className="metric-lbl">Moves</span>
+            </div>
+            <div
+              className={`metric-box${
+                helperSurplus < 0
+                  ? ' metric-box--danger'
+                  : helperSurplus === 0
+                    ? ' metric-box--warn'
+                    : ' metric-box--good'
+              }`}
+              title="Helper surplus: starts at +4 (or 0 in Hard Mode). Below 0 means a win is mathematically impossible."
+            >
+              <span className="metric-val">
+                {helperSurplus > 0 ? `+${helperSurplus}` : helperSurplus}
+              </span>
+              <span className="metric-lbl">Surplus</span>
+            </div>
+          </div>
+
+          {/* Solver Row */}
+          <div className="solver-row">
+            <button className="btn btn--solver" onClick={handleCheckWinnability}>
+              <IconSearch />
+              <span>Check Winnability</span>
+            </button>
+            {solverResult && (
+              <div
+                className={`solver-badge solver-badge--${solverResult.status}`}
+                title={`Searched ${solverResult.nodes.toLocaleString()} states`}
+              >
+                {solverResult.status === 'winnable'
+                  ? 'Winnable ✓'
+                  : solverResult.status === 'unwinnable'
+                    ? 'Unwinnable ✕'
+                    : 'Inconclusive'}
+              </div>
+            )}
+          </div>
+
+          {/* Available Moves List */}
+          <div className="moves-panel">
+            <div className="moves-panel__header">
+              <div className="moves-title-wrap">
+                <h2>Available Moves</h2>
+                <span className="moves-count">{filteredMoves.length}</span>
+              </div>
+              {pileFilter !== null ? (
+                <button className="clear-filter-btn" onClick={() => setPileFilter(null)}>
+                  Clear P{pileFilter + 1} ✕
+                </button>
+              ) : (
+                <span className="keys-hint">Keys 1–9</span>
+              )}
+            </div>
+
+            {isWon ? (
+              <div className="outcome-card outcome-card--win">
+                <div className="outcome-title">You Won!</div>
+                <p>
+                  Cleared all 4 piles in <strong>{game.turn} moves</strong> with{' '}
+                  <strong>{game.wildCards.length}</strong> unused{' '}
+                  {game.wildCards.length === 1 ? 'wild' : 'wilds'}.
+                </p>
+                <div className="outcome-actions">
+                  <button className="btn btn--primary" onClick={() => startNewDeal()}>
+                    New Deal
+                  </button>
+                  <button className="btn" onClick={restartCurrentDeal}>
+                    Replay
+                  </button>
+                </div>
+              </div>
+            ) : isLost ? (
+              <div className="outcome-card outcome-card--loss">
+                <div className="outcome-title">No Moves Left</div>
+                <p>
+                  <strong>{remainingCards}</strong>{' '}
+                  {remainingCards === 1 ? 'card remains' : 'cards remain'} trapped in the piles.
+                </p>
+                <div className="outcome-actions">
+                  {game.history.length > 0 && (
+                    <button className="btn btn--primary" onClick={handleUndo}>
+                      Undo Last
+                    </button>
+                  )}
+                  <button className="btn" onClick={restartCurrentDeal}>
+                    Restart
+                  </button>
+                  <button className="btn" onClick={() => startNewDeal()}>
+                    New Deal
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="moves-list" onMouseLeave={() => setHoveredMoveId(null)}>
+                {filteredMoves.map((move, idx) => {
+                  const isHint = hintMoveId === move.id;
+                  const pileLabels = move.pileIndices.map((pi) => `P${pi + 1}`);
+                  if (move.wildsUsed > 0) {
+                    pileLabels.push(move.wildsUsed === 1 ? 'Wild' : `${move.wildsUsed}W`);
+                  }
+
+                  return (
+                    <button
+                      key={move.id}
+                      type="button"
+                      className={`move-item${isHint ? ' is-hint' : ''}`}
+                      onMouseEnter={() => setHoveredMoveId(move.id)}
+                      onFocus={() => setHoveredMoveId(move.id)}
+                      onBlur={() => setHoveredMoveId(null)}
+                      onClick={() => handlePlayMove(move)}
+                    >
+                      <span className="move-num">{idx < 9 ? idx + 1 : '·'}</span>
+                      <div className="move-main">
+                        <div className="move-cards">
+                          {move.cards.map((c, ci) => (
+                            <React.Fragment key={c.id}>
+                              {ci > 0 && <span className="move-plus">+</span>}
+                              <span className={`move-pill${isRedSuit(c.suit) ? ' is-red' : ''}`}>
+                                {c.char}
+                                {SUIT_SYMBOL[c.suit]}
+                              </span>
+                            </React.Fragment>
+                          ))}
+                          {move.wildCardsUsed.map((wc) => (
+                            <React.Fragment key={wc.id}>
+                              <span className="move-plus">+</span>
+                              <span
+                                className={`move-pill move-pill--wild${isRedSuit(wc.suit) ? ' is-red' : ''}`}
+                              >
+                                {wc.char}
+                                {SUIT_SYMBOL[wc.suit]}
+                              </span>
+                            </React.Fragment>
+                          ))}
+                        </div>
+                        <div className="move-meta">
+                          <span>{pileLabels.join(' · ')}</span>
+                          {isHint && <span className="hint-chip">HINT</span>}
+                        </div>
+                      </div>
+                      <span
+                        className={`move-tag move-tag--${move.tag.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}
+                      >
+                        {move.tag}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Local Stats Panel */}
+          <div className="stats-card">
+            <div className="stats-title">
+              {game.hardMode ? 'Hard Mode Stats' : 'Session Stats'}
+            </div>
+            <div className="stats-grid">
+              <div>
+                <span className="stat-v">{stats.played}</span>
+                <span className="stat-k">Played</span>
+              </div>
+              <div>
+                <span className="stat-v">{winPct}%</span>
+                <span className="stat-k">Win Rate</span>
+              </div>
+              <div>
+                <span className="stat-v">{stats.streak}</span>
+                <span className="stat-k">Streak</span>
+              </div>
+              <div>
+                <span className="stat-v">{stats.bestLeft === null ? '—' : stats.bestLeft}</span>
+                <span className="stat-k">Best Left</span>
+              </div>
+            </div>
+          </div>
+        </aside>
+      </main>
+
+      {showRules && <RulesModal hardMode={game.hardMode} onClose={() => setShowRules(false)} />}
+    </div>
+  );
+}
