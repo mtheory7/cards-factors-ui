@@ -140,12 +140,6 @@ body,
   flex-shrink: 0;
 }
 
-.btn:hover:not(:disabled) {
-  background: rgba(26, 76, 56, 0.96);
-  border-color: rgba(234, 185, 72, 0.65);
-  transform: translateY(-1px);
-}
-
 .btn:active:not(:disabled) {
   transform: translateY(0);
 }
@@ -161,20 +155,10 @@ body,
   border-color: #f6dc91;
 }
 
-.btn--primary:hover:not(:disabled) {
-  background: linear-gradient(180deg, #f7d574 0%, #e3ae34 100%);
-  border-color: #fff0be;
-}
-
 .btn--hard {
   background: rgba(170, 42, 48, 0.72);
   border-color: rgba(245, 130, 130, 0.75);
   color: #fff2f2;
-}
-
-.btn--hard:hover:not(:disabled) {
-  background: rgba(196, 52, 58, 0.9);
-  border-color: #ffaaaa;
 }
 
 .toast-banner {
@@ -321,11 +305,6 @@ body,
 
 .wild-card:first-child {
   margin-left: 0;
-}
-
-.wild-card:hover {
-  transform: translateY(-4px);
-  z-index: 40 !important;
 }
 
 .wild-card.is-active-wild {
@@ -624,11 +603,6 @@ body,
   border-width: 1.5px;
 }
 
-.pile-card--front:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 14px rgba(0, 0, 0, 0.42);
-}
-
 .pile-card.is-play-target {
   border-color: var(--gold);
   border-width: 2px;
@@ -759,11 +733,6 @@ body,
   letter-spacing: 0.05em;
   cursor: pointer;
   transition: background 0.14s ease, transform 0.12s ease;
-}
-
-.front-badge:hover {
-  background: #f5d46e;
-  transform: translateY(-1px);
 }
 
 .front-badge.is-active {
@@ -903,42 +872,67 @@ body,
   margin-top: 2px;
 }
 
-/* Solver Row */
+/* Solver Row: Check Winnability (Left) + Hint (Right) */
 .solver-row {
-  display: flex;
-  align-items: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
   gap: 6px;
+  align-items: stretch;
 }
 
-.btn--solver {
-  flex: 1;
+.btn--solver,
+.btn--hint {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  line-height: 1;
   justify-content: center;
-  padding: 6px 8px;
+  overflow: hidden;
+  transition: background 0.15s ease, border-color 0.15s ease;
 }
 
-.solver-badge {
-  padding: 5px 8px;
-  border-radius: 7px;
-  font-size: 10.5px;
-  font-weight: 700;
+.btn--solver span,
+.btn--hint span {
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.solver-badge--winnable {
+.btn--solver-winnable {
   background: rgba(44, 140, 88, 0.3);
-  border: 1px solid rgba(110, 224, 159, 0.6);
+  border-color: rgba(110, 224, 159, 0.6);
   color: var(--good);
 }
 
-.solver-badge--unwinnable {
+.btn--solver-unwinnable {
   background: rgba(180, 48, 54, 0.3);
-  border: 1px solid rgba(240, 118, 118, 0.6);
+  border-color: rgba(240, 118, 118, 0.6);
   color: #ffbbbb;
 }
 
-.solver-badge--inconclusive {
+.btn--solver-inconclusive {
   background: rgba(234, 185, 72, 0.22);
-  border: 1px solid rgba(234, 185, 72, 0.55);
+  border-color: rgba(234, 185, 72, 0.55);
+  color: var(--gold-soft);
+}
+
+.btn--hint-active {
+  background: rgba(44, 140, 88, 0.24);
+  border-color: rgba(110, 224, 159, 0.65);
+  color: var(--good);
+}
+
+.btn--hint-unwinnable {
+  background: rgba(180, 48, 54, 0.22);
+  border-color: rgba(240, 118, 118, 0.5);
+  color: #ffbbbb;
+}
+
+.btn--hint-inconclusive {
+  background: rgba(234, 185, 72, 0.18);
+  border-color: rgba(234, 185, 72, 0.5);
   color: var(--gold-soft);
 }
 
@@ -1045,12 +1039,16 @@ body,
   transition: transform 0.1s ease, background 0.14s ease, border-color 0.14s ease;
 }
 
-.move-item:hover,
 .move-item:focus-visible {
   outline: none;
   background: rgba(30, 82, 58, 0.94);
   border-color: var(--gold);
   transform: translateX(2px);
+}
+
+.move-item:active {
+  background: rgba(30, 82, 58, 0.94);
+  border-color: var(--gold);
 }
 
 .move-item.is-hint {
@@ -1307,10 +1305,6 @@ body,
   cursor: pointer;
 }
 
-.icon-btn:hover {
-  background: rgba(255, 255, 255, 0.14);
-}
-
 .modal-body {
   padding: 12px 18px 16px;
 }
@@ -1412,6 +1406,76 @@ body,
 }
 
 /* =========================================================================
+   Hover Styles (Pointer Devices Only — Prevents Sticky Mobile Highlights)
+   ========================================================================= */
+
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover:not(:disabled) {
+    background: rgba(26, 76, 56, 0.96);
+    border-color: rgba(234, 185, 72, 0.65);
+    transform: translateY(-1px);
+  }
+
+  .btn--solver:hover:not(:disabled),
+  .btn--hint:hover:not(:disabled) {
+    transform: none;
+  }
+
+  .btn--primary:hover:not(:disabled) {
+    background: linear-gradient(180deg, #f7d574 0%, #e3ae34 100%);
+    border-color: #fff0be;
+  }
+
+  .btn--hard:hover:not(:disabled) {
+    background: rgba(196, 52, 58, 0.9);
+    border-color: #ffaaaa;
+  }
+
+  .btn--solver-winnable:hover:not(:disabled),
+  .btn--hint-active:hover:not(:disabled) {
+    background: rgba(44, 140, 88, 0.38);
+    border-color: var(--good);
+  }
+
+  .btn--solver-unwinnable:hover:not(:disabled),
+  .btn--hint-unwinnable:hover:not(:disabled) {
+    background: rgba(180, 48, 54, 0.38);
+    border-color: var(--danger);
+  }
+
+  .btn--solver-inconclusive:hover:not(:disabled),
+  .btn--hint-inconclusive:hover:not(:disabled) {
+    background: rgba(234, 185, 72, 0.3);
+    border-color: var(--gold);
+  }
+
+  .wild-card:hover {
+    transform: translateY(-4px);
+    z-index: 40 !important;
+  }
+
+  .pile-card--front:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.42);
+  }
+
+  .front-badge:hover {
+    background: #f5d46e;
+    transform: translateY(-1px);
+  }
+
+  .move-item:hover {
+    background: rgba(30, 82, 58, 0.94);
+    border-color: var(--gold);
+    transform: translateX(2px);
+  }
+
+  .icon-btn:hover {
+    background: rgba(255, 255, 255, 0.14);
+  }
+}
+
+/* =========================================================================
    Responsive Breakpoints
    ========================================================================= */
 
@@ -1429,6 +1493,20 @@ body,
   }
 }
 
+@media (min-width: 581px) and (max-width: 840px) and (orientation: portrait) {
+  .reserves-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .reserve-zone--completed {
+    order: 1;
+  }
+
+  .reserve-zone--wild {
+    order: 2;
+  }
+}
+
 @media (max-width: 580px) {
   .factors-app {
     padding: 8px 8px 18px;
@@ -1443,10 +1521,15 @@ body,
   }
 
   .reserve-zone--completed {
+    order: 1;
     flex-direction: row;
     justify-content: space-between;
     align-items: center;
     padding: 8px 12px;
+  }
+
+  .reserve-zone--wild {
+    order: 2;
   }
 
   .completed-stack-wrap {

@@ -42,6 +42,10 @@ function formatCardText(card) {
   return `${card.char}${SUIT_SYMBOL[card.suit]}`;
 }
 
+function getPositionKey(piles, wildCount, hardMode) {
+  return `${hardMode ? 'H' : 'S'}|${wildCount}|${piles.map((p) => p.map((c) => c.id).join(',')).join('|')}`;
+}
+
 /* =========================================================================
    Deterministic PRNG & Dealing
    ========================================================================= */
@@ -719,6 +723,16 @@ function IconSearch() {
   );
 }
 
+function IconLightbulb() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M9 18h6" />
+      <path d="M10 22h4" />
+      <path d="M15.09 14c.18-.98.65-1.74 1.41-2.5A4.65 4.65 0 0 0 18 8 6 6 0 0 0 6 8c0 1 .23 2.23 1.5 3.5A4.61 4.61 0 0 1 8.91 14" />
+    </svg>
+  );
+}
+
 function IconClose() {
   return (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
@@ -844,11 +858,13 @@ export default function App() {
   const [pileFilter, setPileFilter] = useState(null);
   const [solverResult, setSolverResult] = useState(null);
   const [hintMoveId, setHintMoveId] = useState(null);
+  const [hintUnavailable, setHintUnavailable] = useState(null);
   const [showRules, setShowRules] = useState(false);
   const [statusToast, setStatusToast] = useState(null);
   const [stats, setStats] = useState(() => loadStats(false));
 
   const recordedDealKeysRef = useRef(new Set());
+  const solverCacheRef = useRef({ key: null, result: null });
 
   const moves = useMemo(
     () => enumerateMoves(game.piles, game.wildCards, game.hardMode),
@@ -910,12 +926,23 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [statusToast]);
 
-  const resetTransient = () => {
+  const resetTransient = useCallback(() => {
     setHoveredMoveId(null);
     setPileFilter(null);
     setSolverResult(null);
     setHintMoveId(null);
-  };
+    setHintUnavailable(null);
+  }, []);
+
+  const getOrSolveCurrentPosition = useCallback(() => {
+    const key = getPositionKey(game.piles, game.wildCards.length, game.hardMode);
+    if (solverCacheRef.current.key === key && solverCacheRef.current.result) {
+      return solverCacheRef.current.result;
+    }
+    const res = solvePosition(game.piles, game.wildCards.length, game.hardMode, 200000);
+    solverCacheRef.current = { key, result: res };
+    return res;
+  }, [game.piles, game.wildCards.length, game.hardMode]);
 
   const startNewDeal = useCallback(
     (nextHard = game.hardMode) => {
@@ -923,7 +950,7 @@ export default function App() {
       setHardMode(nextHard);
       setGame(createInitialState(randomSeed(), nextHard, 'random'));
     },
-    [game.hardMode]
+    [game.hardMode, resetTransient]
   );
 
   const startWinnableDeal = useCallback(
@@ -939,6 +966,10 @@ export default function App() {
         if (enumerateMoves(candidate.piles, candidate.wildCards, nextHard).length === 0) continue;
         const result = solvePosition(candidate.piles, candidate.wildCards.length, nextHard, nodeCap);
         if (result.status === 'winnable') {
+          solverCacheRef.current = {
+            key: getPositionKey(candidate.piles, candidate.wildCards.length, nextHard),
+            result,
+          };
           setGame({
             ...candidate,
             lastNotice: `Verified winnable deal found (${attempt} ${attempt === 1 ? 'try' : 'tries'}).`,
@@ -955,7 +986,7 @@ export default function App() {
           : 'Dealt a fresh random board.'
       );
     },
-    [game.hardMode]
+    [game.hardMode, resetTransient]
   );
 
   const startDailyDeal = useCallback(
@@ -966,7 +997,7 @@ export default function App() {
       const seed = hashStringSeed(`factors-${dateKey}-${nextHard ? 'hard' : 'std'}`);
       setGame(createInitialState(seed, nextHard, 'daily', `Daily ${dateKey}`));
     },
-    [game.hardMode]
+    [game.hardMode, resetTransient]
   );
 
   const restartCurrentDeal = useCallback(() => {
@@ -974,21 +1005,18 @@ export default function App() {
     setGame((prev) =>
       createInitialState(prev.seed, prev.hardMode, prev.dealType, prev.dealLabel)
     );
-  }, []);
+  }, [resetTransient]);
 
-  const handlePlayMove = useCallback((move) => {
-    setHoveredMoveId(null);
-    setPileFilter(null);
-    setSolverResult(null);
-    setHintMoveId(null);
-    setGame((prev) => applyMoveToState(prev, move));
-  }, []);
+  const handlePlayMove = useCallback(
+    (move) => {
+      resetTransient();
+      setGame((prev) => applyMoveToState(prev, move));
+    },
+    [resetTransient]
+  );
 
   const handleUndo = useCallback(() => {
-    setHoveredMoveId(null);
-    setPileFilter(null);
-    setSolverResult(null);
-    setHintMoveId(null);
+    resetTransient();
     setGame((prev) => {
       if (prev.history.length === 0) return prev;
       const last = prev.history[prev.history.length - 1];
@@ -1002,7 +1030,7 @@ export default function App() {
         history: prev.history.slice(0, -1),
       };
     });
-  }, []);
+  }, [resetTransient]);
 
   const handleToggleMode = useCallback(() => {
     const nextHard = !hardMode;
@@ -1023,17 +1051,34 @@ export default function App() {
       setSolverResult({ status: 'unwinnable', nodes: 0 });
       return;
     }
-    const res = solvePosition(game.piles, game.wildCards.length, game.hardMode, 200000);
+    const res = getOrSolveCurrentPosition();
     setSolverResult({ status: res.status, nodes: res.nodes });
+  }, [isWon, isLost, getOrSolveCurrentPosition]);
+
+  const handleHint = useCallback(() => {
+    if (isWon || isLost) return;
+    const res = getOrSolveCurrentPosition();
     if (res.status === 'winnable' && res.hintMove) {
       const matched = moves.find(
         (m) => m.pileMask === res.hintMove.pileMask && m.wildsUsed === res.hintMove.wildsUsed
       );
-      setHintMoveId(matched ? matched.id : null);
-    } else {
-      setHintMoveId(null);
+      if (matched) {
+        setHintMoveId(matched.id);
+        setHintUnavailable(null);
+        if (pileFilter !== null && !matched.pileIndices.includes(pileFilter)) {
+          setPileFilter(null);
+        }
+        return;
+      }
     }
-  }, [game.piles, game.wildCards.length, game.hardMode, isWon, isLost, moves]);
+    setHintMoveId(null);
+    setHintUnavailable(res.status);
+    setStatusToast(
+      res.status === 'unwinnable'
+        ? 'No hint available — this position is unwinnable.'
+        : 'Search limit reached — hint unavailable for this position.'
+    );
+  }, [isWon, isLost, getOrSolveCurrentPosition, moves, pileFilter]);
 
   const handlePileClick = (pileIndex) => {
     if (isWon || isLost) return;
@@ -1381,24 +1426,56 @@ export default function App() {
             </div>
           </div>
 
-          {/* Solver Row */}
+          {/* Solver Row: Check Winnability (Left) + Hint (Right) */}
           <div className="solver-row">
-            <button className="btn btn--solver" onClick={handleCheckWinnability}>
-              <IconSearch />
-              <span>Check Winnability</span>
+            <button
+              type="button"
+              className={`btn btn--solver${solverResult ? ` btn--solver-${solverResult.status}` : ''}`}
+              onClick={handleCheckWinnability}
+              title={
+                solverResult
+                  ? `Searched ${solverResult.nodes.toLocaleString()} states — click to re-check`
+                  : 'Check whether this position is still winnable'
+              }
+            >
+              {!solverResult && <IconSearch />}
+              <span>
+                {!solverResult
+                  ? 'Check Winnability'
+                  : solverResult.status === 'winnable'
+                    ? 'Winnable ✓'
+                    : solverResult.status === 'unwinnable'
+                      ? 'Unwinnable ✕'
+                      : 'Inconclusive'}
+              </span>
             </button>
-            {solverResult && (
-              <div
-                className={`solver-badge solver-badge--${solverResult.status}`}
-                title={`Searched ${solverResult.nodes.toLocaleString()} states`}
-              >
-                {solverResult.status === 'winnable'
-                  ? 'Winnable ✓'
-                  : solverResult.status === 'unwinnable'
-                    ? 'Unwinnable ✕'
-                    : 'Inconclusive'}
-              </div>
-            )}
+
+            <button
+              type="button"
+              className={`btn btn--hint${
+                hintMoveId
+                  ? ' btn--hint-active'
+                  : hintUnavailable
+                    ? ` btn--hint-${hintUnavailable}`
+                    : ''
+              }`}
+              onClick={handleHint}
+              disabled={isWon || isLost}
+              title={
+                hintMoveId
+                  ? 'Winning first move highlighted below'
+                  : hintUnavailable === 'unwinnable'
+                    ? 'No winning move found from this position'
+                    : hintUnavailable === 'inconclusive'
+                      ? 'Search limit reached — hint unavailable'
+                      : 'Highlight a winning next move'
+              }
+            >
+              <IconLightbulb />
+              <span>
+                {hintMoveId ? 'Hint Shown' : hintUnavailable ? 'No Hint' : 'Hint'}
+              </span>
+            </button>
           </div>
 
           {/* Available Moves List */}
@@ -1466,13 +1543,29 @@ export default function App() {
 
                   return (
                     <button
-                      key={move.id}
+                      key={`${game.seed}-${game.turn}-${move.id}-${move.cards.map((c) => c.id).join('')}`}
                       type="button"
                       className={`move-item${isHint ? ' is-hint' : ''}`}
-                      onMouseEnter={() => setHoveredMoveId(move.id)}
-                      onFocus={() => setHoveredMoveId(move.id)}
+                      onPointerEnter={(e) => {
+                        if (e.pointerType === 'mouse') setHoveredMoveId(move.id);
+                      }}
+                      onPointerLeave={(e) => {
+                        if (e.pointerType === 'mouse') setHoveredMoveId(null);
+                      }}
+                      onFocus={(e) => {
+                        try {
+                          if (e.currentTarget.matches(':focus-visible')) {
+                            setHoveredMoveId(move.id);
+                          }
+                        } catch {
+                          // Ignore selector errors on older browsers
+                        }
+                      }}
                       onBlur={() => setHoveredMoveId(null)}
-                      onClick={() => handlePlayMove(move)}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        handlePlayMove(move);
+                      }}
                     >
                       <span className="move-num">{idx < 9 ? idx + 1 : '·'}</span>
                       <div className="move-main">
