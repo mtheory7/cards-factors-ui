@@ -10,6 +10,7 @@ const SUIT_SYMBOL = { S: '♠', H: '♥', D: '♦', C: '♣' };
 const SUIT_NAME = { S: 'Spades', H: 'Hearts', D: 'Diamonds', C: 'Clubs' };
 const STORAGE_KEY_STANDARD = 'factors_solitaire_stats_standard_v1';
 const STORAGE_KEY_HARD = 'factors_solitaire_stats_hard_v1';
+const STORAGE_KEY_DAILY_WINS = 'factors_solitaire_daily_wins_v1';
 const DEFAULT_STATS = { played: 0, wins: 0, streak: 0, maxStreak: 0, bestLeft: null };
 
 function rankChar(rank) {
@@ -40,6 +41,76 @@ function byteToKeyChar(b) {
 
 function formatCardText(card) {
   return `${card.char}${SUIT_SYMBOL[card.suit]}`;
+}
+
+function formatSeedCode(seed) {
+  return `#${(seed >>> 0).toString(16).toUpperCase().padStart(8, '0')}`;
+}
+
+function parseDealInput(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { error: 'Enter a deal code (e.g. #A3F19C2B) or a daily date (e.g. 2026-12-30).' };
+  }
+
+  const dailyMatch = trimmed.match(/^(?:daily\s+)?(\d{4})-(\d{2})-(\d{2})$/i);
+  if (dailyMatch) {
+    const [, yStr, mStr, dStr] = dailyMatch;
+    const year = Number(yStr);
+    const month = Number(mStr);
+    const day = Number(dStr);
+    const dt = new Date(Date.UTC(year, month - 1, day));
+    if (
+      dt.getUTCFullYear() !== year ||
+      dt.getUTCMonth() !== month - 1 ||
+      dt.getUTCDate() !== day
+    ) {
+      return { error: 'Invalid calendar date. Use YYYY-MM-DD (e.g. 2026-12-30).' };
+    }
+    return { type: 'daily', dateKey: `${yStr}-${mStr}-${dStr}` };
+  }
+
+  const hexMatch = trimmed.match(/^(?:#|0x)?([0-9a-f]{1,8})$/i);
+  if (hexMatch) {
+    const seed = parseInt(hexMatch[1], 16) >>> 0;
+    return { type: 'hex', seed, label: formatSeedCode(seed) };
+  }
+
+  return {
+    error: 'Unrecognized code. Enter up to 8 hex digits (e.g. #A3F19C2B) or a daily date (e.g. Daily 2026-12-30).',
+  };
+}
+
+async function copyTextToClipboard(text) {
+  if (
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function' &&
+    window.isSecureContext
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to legacy textarea fallback
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  document.body.appendChild(textarea);
+  textarea.select();
+  textarea.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(textarea);
+  return ok;
 }
 
 function getPositionKey(piles, wildCount, hardMode) {
@@ -140,7 +211,7 @@ function sweepState(rawPiles, rawWilds, rawCompleted) {
   return { piles, wildCards, completedCards, collectedWilds, autoClearedSevens };
 }
 
-function createInitialState(seed, hardMode, dealType = 'random', label = null) {
+function createInitialState(seed, hardMode, dealType = 'random', label = null, dailyDateKey = null) {
   const rawPiles = buildShuffledPiles(seed);
   const swept = sweepState(rawPiles, [], []);
   const sweptBits = [];
@@ -158,7 +229,8 @@ function createInitialState(seed, hardMode, dealType = 'random', label = null) {
   return {
     seed,
     dealType,
-    dealLabel: label || `#${seed.toString(16).toUpperCase().slice(-6).padStart(6, '0')}`,
+    dealLabel: label || formatSeedCode(seed),
+    dailyDateKey,
     hardMode,
     piles: swept.piles,
     wildCards: swept.wildCards,
@@ -626,7 +698,7 @@ function solvePosition(piles, wildCount, hardMode, maxNodes = 200000) {
 }
 
 /* =========================================================================
-   Stats Persistence
+   Stats & Daily Completion Persistence
    ========================================================================= */
 
 function loadStats(hardMode) {
@@ -646,6 +718,28 @@ function saveStats(hardMode, stats) {
       hardMode ? STORAGE_KEY_HARD : STORAGE_KEY_STANDARD,
       JSON.stringify(stats)
     );
+  } catch {
+    // Ignore storage errors in private mode / restricted sandboxes
+  }
+}
+
+function loadSolvedDailies() {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY_DAILY_WINS);
+    if (!raw) return { standard: [], hard: [] };
+    const parsed = JSON.parse(raw);
+    return {
+      standard: Array.isArray(parsed?.standard) ? parsed.standard : [],
+      hard: Array.isArray(parsed?.hard) ? parsed.hard : [],
+    };
+  } catch {
+    return { standard: [], hard: [] };
+  }
+}
+
+function saveSolvedDailies(data) {
+  try {
+    window.localStorage.setItem(STORAGE_KEY_DAILY_WINS, JSON.stringify(data));
   } catch {
     // Ignore storage errors in private mode / restricted sandboxes
   }
@@ -682,6 +776,34 @@ function IconCalendar() {
       <line x1="16" y1="2" x2="16" y2="6" />
       <line x1="8" y1="2" x2="8" y2="6" />
       <line x1="3" y1="10" x2="21" y2="10" />
+    </svg>
+  );
+}
+
+function IconCheck() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" strokeLinejoin="round">
+      <polyline points="20 6 9 17 4 12" />
+    </svg>
+  );
+}
+
+function IconCopy() {
+  return (
+    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </svg>
+  );
+}
+
+function IconLoad() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+      <line x1="4" y1="9" x2="20" y2="9" />
+      <line x1="4" y1="15" x2="20" y2="15" />
+      <line x1="10" y1="3" x2="8" y2="21" />
+      <line x1="16" y1="3" x2="14" y2="21" />
     </svg>
   );
 }
@@ -739,6 +861,114 @@ function IconClose() {
       <line x1="18" y1="6" x2="6" y2="18" />
       <line x1="6" y1="6" x2="18" y2="18" />
     </svg>
+  );
+}
+
+/* =========================================================================
+   Load Deal Modal Component
+   ========================================================================= */
+
+function LoadDealModal({ currentHardMode, onLoad, onClose }) {
+  const [inputValue, setInputValue] = useState('');
+  const [targetHard, setTargetHard] = useState(currentHardMode);
+  const [error, setError] = useState(null);
+  const inputRef = useRef(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const parsed = parseDealInput(inputValue);
+    if (parsed.error) {
+      setError(parsed.error);
+      return;
+    }
+    onLoad(parsed, targetHard);
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Load specific deal"
+    >
+      <div className="modal-card modal-card--narrow" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <div>
+            <h2>Load Deal</h2>
+            <p className="modal-subtitle">Paste a copied hex deal code or daily date</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label="Close load deal dialog">
+            <IconClose />
+          </button>
+        </div>
+
+        <form className="modal-body load-form" onSubmit={handleSubmit}>
+          <label className="load-label" htmlFor="deal-code-input">
+            Deal Code or Daily Date
+          </label>
+          <input
+            ref={inputRef}
+            id="deal-code-input"
+            type="text"
+            className={`load-input${error ? ' is-invalid' : ''}`}
+            value={inputValue}
+            onChange={(e) => {
+              setInputValue(e.target.value);
+              if (error) setError(null);
+            }}
+            placeholder="#A3F19C2B or Daily 2026-12-30"
+            autoComplete="off"
+            spellCheck="false"
+            autoCapitalize="characters"
+            aria-invalid={error ? 'true' : 'false'}
+          />
+          {error && (
+            <div className="load-error" role="alert">
+              {error}
+            </div>
+          )}
+
+          <div className="load-mode-row">
+            <span className="load-label">Mode</span>
+            <div className="mode-seg" role="group" aria-label="Rules mode for loaded deal">
+              <button
+                type="button"
+                className={`mode-seg__btn${!targetHard ? ' is-active' : ''}`}
+                onClick={() => setTargetHard(false)}
+              >
+                Standard
+              </button>
+              <button
+                type="button"
+                className={`mode-seg__btn mode-seg__btn--hard${targetHard ? ' is-active' : ''}`}
+                onClick={() => setTargetHard(true)}
+              >
+                Hard Mode
+              </button>
+            </div>
+          </div>
+
+          <p className="load-help">
+            Accepts 8-digit hex codes (with or without <code>#</code>) or dates like{' '}
+            <code>2026-12-30</code>. Note that Standard and Hard Mode Daily deals use separate shuffles.
+          </p>
+
+          <div className="load-actions">
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn--primary">
+              Load Deal
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   );
 }
 
@@ -860,8 +1090,12 @@ export default function App() {
   const [hintMoveId, setHintMoveId] = useState(null);
   const [hintUnavailable, setHintUnavailable] = useState(null);
   const [showRules, setShowRules] = useState(false);
+  const [showLoadModal, setShowLoadModal] = useState(false);
+  const [copiedDealLabel, setCopiedDealLabel] = useState(null);
   const [statusToast, setStatusToast] = useState(null);
   const [stats, setStats] = useState(() => loadStats(false));
+  const [todayKey, setTodayKey] = useState(() => getLocalDateKey());
+  const [solvedDailies, setSolvedDailies] = useState(() => loadSolvedDailies());
 
   const recordedDealKeysRef = useRef(new Set());
   const solverCacheRef = useRef({ key: null, result: null });
@@ -883,6 +1117,8 @@ export default function App() {
 
   const isWon = remainingCards === 0;
   const isLost = !isWon && moves.length === 0;
+  const isTodayDailySolved = solvedDailies[hardMode ? 'hard' : 'standard'].includes(todayKey);
+  const isDealCopied = copiedDealLabel === game.dealLabel;
 
   const filteredMoves = useMemo(() => {
     if (pileFilter === null) return moves;
@@ -898,6 +1134,22 @@ export default function App() {
   useEffect(() => {
     setStats(loadStats(hardMode));
   }, [hardMode]);
+
+  // Keep today's date fresh if tab stays open past midnight
+  useEffect(() => {
+    const syncToday = () => {
+      const current = getLocalDateKey();
+      setTodayKey((prev) => (prev === current ? prev : current));
+    };
+    const intervalId = window.setInterval(syncToday, 60000);
+    window.addEventListener('focus', syncToday);
+    document.addEventListener('visibilitychange', syncToday);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', syncToday);
+      document.removeEventListener('visibilitychange', syncToday);
+    };
+  }, []);
 
   // Record finished deal outcome once per unique (mode, seed, dealType)
   useEffect(() => {
@@ -919,6 +1171,22 @@ export default function App() {
     });
   }, [isWon, isLost, game.hardMode, game.dealType, game.seed, remainingCards]);
 
+  // Persist solved daily deals separately per mode
+  useEffect(() => {
+    if (!isWon || game.dealType !== 'daily' || !game.dailyDateKey) return;
+    const modeKey = game.hardMode ? 'hard' : 'standard';
+    const dateKey = game.dailyDateKey;
+    setSolvedDailies((prev) => {
+      if (prev[modeKey].includes(dateKey)) return prev;
+      const next = {
+        ...prev,
+        [modeKey]: [...prev[modeKey], dateKey].sort(),
+      };
+      saveSolvedDailies(next);
+      return next;
+    });
+  }, [isWon, game.dealType, game.dailyDateKey, game.hardMode]);
+
   // Auto-clear transient status banner
   useEffect(() => {
     if (!statusToast) return;
@@ -926,12 +1194,20 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [statusToast]);
 
+  // Auto-clear copied checkmark on the deal chip
+  useEffect(() => {
+    if (!copiedDealLabel) return;
+    const id = window.setTimeout(() => setCopiedDealLabel(null), 1800);
+    return () => window.clearTimeout(id);
+  }, [copiedDealLabel]);
+
   const resetTransient = useCallback(() => {
     setHoveredMoveId(null);
     setPileFilter(null);
     setSolverResult(null);
     setHintMoveId(null);
     setHintUnavailable(null);
+    setCopiedDealLabel(null);
   }, []);
 
   const getOrSolveCurrentPosition = useCallback(() => {
@@ -994,16 +1270,66 @@ export default function App() {
       resetTransient();
       setHardMode(nextHard);
       const dateKey = getLocalDateKey();
+      setTodayKey(dateKey);
       const seed = hashStringSeed(`factors-${dateKey}-${nextHard ? 'hard' : 'std'}`);
-      setGame(createInitialState(seed, nextHard, 'daily', `Daily ${dateKey}`));
+      setGame(createInitialState(seed, nextHard, 'daily', `Daily ${dateKey}`, dateKey));
     },
     [game.hardMode, resetTransient]
   );
 
+  const handleLoadDeal = useCallback(
+    (parsed, targetHard) => {
+      resetTransient();
+      setHardMode(targetHard);
+      setShowLoadModal(false);
+      if (parsed.type === 'daily') {
+        const seed = hashStringSeed(`factors-${parsed.dateKey}-${targetHard ? 'hard' : 'std'}`);
+        setGame(
+          createInitialState(
+            seed,
+            targetHard,
+            'daily',
+            `Daily ${parsed.dateKey}`,
+            parsed.dateKey
+          )
+        );
+        setStatusToast(
+          `Loaded Daily ${parsed.dateKey}${targetHard ? ' (Hard Mode)' : ''}.`
+        );
+        return;
+      }
+      setGame(createInitialState(parsed.seed, targetHard, 'custom', parsed.label, null));
+      setStatusToast(`Loaded deal ${parsed.label}${targetHard ? ' (Hard Mode)' : ''}.`);
+    },
+    [resetTransient]
+  );
+
+  const handleCopyDealCode = useCallback(async () => {
+    const text = game.dealLabel;
+    let ok = false;
+    try {
+      ok = await copyTextToClipboard(text);
+    } catch {
+      ok = false;
+    }
+    if (ok) {
+      setCopiedDealLabel(text);
+      setStatusToast(`Copied ${text} to clipboard.`);
+    } else {
+      setStatusToast(`Could not copy automatically — deal code is ${text}.`);
+    }
+  }, [game.dealLabel]);
+
   const restartCurrentDeal = useCallback(() => {
     resetTransient();
     setGame((prev) =>
-      createInitialState(prev.seed, prev.hardMode, prev.dealType, prev.dealLabel)
+      createInitialState(
+        prev.seed,
+        prev.hardMode,
+        prev.dealType,
+        prev.dealLabel,
+        prev.dailyDateKey
+      )
     );
   }, [resetTransient]);
 
@@ -1091,11 +1417,14 @@ export default function App() {
     const onKeyDown = (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === 'Escape') {
-        if (showRules) setShowRules(false);
+        if (showLoadModal) setShowLoadModal(false);
+        else if (showRules) setShowRules(false);
         else if (pileFilter !== null) setPileFilter(null);
         return;
       }
-      if (showRules) return;
+      if (showRules || showLoadModal) return;
+      const tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
       if ((e.key === 'z' || e.key === 'Z' || e.key === 'u' || e.key === 'U') && game.history.length > 0) {
         e.preventDefault();
         handleUndo();
@@ -1111,7 +1440,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [showRules, pileFilter, filteredMoves, game.history.length, handlePlayMove, handleUndo]);
+  }, [showRules, showLoadModal, pileFilter, filteredMoves, game.history.length, handlePlayMove, handleUndo]);
 
   const winPct = stats.played > 0 ? Math.round((stats.wins / stats.played) * 100) : 0;
   const completedCount = game.completedCards.length;
@@ -1124,9 +1453,16 @@ export default function App() {
         <div className="brand">
           <div className="brand-title-row">
             <h1>FACTORS</h1>
-            <span className="deal-chip" title="Current deal identifier">
-              {game.dealLabel}
-            </span>
+            <button
+              type="button"
+              className={`deal-chip${isDealCopied ? ' is-copied' : ''}`}
+              onClick={handleCopyDealCode}
+              title={`Click to copy ${game.dealLabel} to clipboard`}
+              aria-label={`Copy deal code ${game.dealLabel} to clipboard`}
+            >
+              <span>{game.dealLabel}</span>
+              {isDealCopied ? <IconCheck /> : <IconCopy />}
+            </button>
             {game.hardMode && (
               <span className="hard-chip" title="4s and 9s require two factors (1.44% winnable over 1M games)">
                 HARD MODE · 1.44%
@@ -1152,9 +1488,25 @@ export default function App() {
             <IconSparkle />
             <span>Winnable</span>
           </button>
-          <button className="btn" onClick={() => startDailyDeal()}>
-            <IconCalendar />
+          <button
+            className={`btn${isTodayDailySolved ? ' btn--daily-solved' : ''}`}
+            onClick={() => startDailyDeal()}
+            title={
+              isTodayDailySolved
+                ? `Today's ${hardMode ? 'Hard Mode ' : ''}Daily deal solved! Click to replay.`
+                : `Play today's ${hardMode ? 'Hard Mode ' : ''}Daily deal`
+            }
+          >
+            {isTodayDailySolved ? <IconCheck /> : <IconCalendar />}
             <span>Daily</span>
+          </button>
+          <button
+            className="btn"
+            onClick={() => setShowLoadModal(true)}
+            title="Load a specific deal code or daily date"
+          >
+            <IconLoad />
+            <span>Load</span>
           </button>
           <button
             className="btn"
@@ -1397,7 +1749,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* RIGHT: Interactive Moves & Status Sidebar */}
+        {/* RIGHT: Interactive Sidebar & Moves List */}
         <aside className="sidebar" aria-label="Game status and available moves">
           {/* Telemetry Strip */}
           <div className="metrics-row">
@@ -1634,6 +1986,14 @@ export default function App() {
           </div>
         </aside>
       </main>
+
+      {showLoadModal && (
+        <LoadDealModal
+          currentHardMode={hardMode}
+          onLoad={handleLoadDeal}
+          onClose={() => setShowLoadModal(false)}
+        />
+      )}
 
       {showRules && <RulesModal hardMode={game.hardMode} onClose={() => setShowRules(false)} />}
     </div>

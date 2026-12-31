@@ -89,15 +89,40 @@ body,
 }
 
 .deal-chip {
+  appearance: none;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: 9.5px;
   font-weight: 600;
+  line-height: 1.2;
   letter-spacing: 0.04em;
-  padding: 2px 6px;
+  padding: 3px 7px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   color: var(--text-muted);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.deal-chip svg {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.deal-chip:active {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.deal-chip.is-copied {
+  background: rgba(46, 160, 98, 0.34);
+  border-color: var(--good);
+  color: #c8ffe0;
 }
 
 .hard-chip {
@@ -159,6 +184,13 @@ body,
   background: rgba(170, 42, 48, 0.72);
   border-color: rgba(245, 130, 130, 0.75);
   color: #fff2f2;
+}
+
+.btn--daily-solved {
+  background: rgba(46, 160, 98, 0.42);
+  border-color: var(--good);
+  color: #c8ffe0;
+  box-shadow: 0 0 0 1px rgba(110, 224, 159, 0.25);
 }
 
 .toast-banner {
@@ -1244,7 +1276,7 @@ body,
 }
 
 /* =========================================================================
-   Rules Modal
+   Modals (Rules & Load Deal)
    ========================================================================= */
 
 .modal-backdrop {
@@ -1268,6 +1300,10 @@ body,
   border-radius: 14px;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
   color: var(--text-light);
+}
+
+.modal-card--narrow {
+  width: min(440px, 100%);
 }
 
 .modal-header {
@@ -1307,6 +1343,109 @@ body,
 
 .modal-body {
   padding: 12px 18px 16px;
+}
+
+/* Load Deal Modal */
+.load-form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.load-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--gold-soft);
+}
+
+.load-input {
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1.5px solid rgba(218, 182, 86, 0.42);
+  background: rgba(6, 22, 16, 0.9);
+  color: var(--text-light);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+}
+
+.load-input:focus {
+  outline: none;
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px rgba(234, 185, 72, 0.25);
+}
+
+.load-input.is-invalid {
+  border-color: var(--danger);
+}
+
+.load-error {
+  font-size: 11px;
+  color: #ffb8b8;
+  line-height: 1.35;
+}
+
+.load-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.mode-seg {
+  display: inline-flex;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid rgba(218, 182, 86, 0.35);
+  background: rgba(6, 22, 16, 0.8);
+}
+
+.mode-seg__btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 5px 11px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.mode-seg__btn.is-active {
+  background: rgba(234, 185, 72, 0.24);
+  color: var(--gold-soft);
+}
+
+.mode-seg__btn--hard.is-active {
+  background: rgba(170, 42, 48, 0.72);
+  color: #fff2f2;
+}
+
+.load-help {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.load-help code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.32);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10px;
+  color: var(--text-light);
+}
+
+.load-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 .rules-grid {
@@ -1410,6 +1549,18 @@ body,
    ========================================================================= */
 
 @media (hover: hover) and (pointer: fine) {
+  .deal-chip:hover {
+    background: rgba(255, 255, 255, 0.15);
+    border-color: rgba(234, 185, 72, 0.6);
+    color: var(--text-light);
+  }
+
+  .deal-chip.is-copied:hover {
+    background: rgba(46, 160, 98, 0.44);
+    border-color: var(--good);
+    color: #c8ffe0;
+  }
+
   .btn:hover:not(:disabled) {
     background: rgba(26, 76, 56, 0.96);
     border-color: rgba(234, 185, 72, 0.65);
@@ -1431,6 +1582,11 @@ body,
     border-color: #ffaaaa;
   }
 
+  .btn--daily-solved:hover:not(:disabled) {
+    background: rgba(46, 160, 98, 0.56);
+    border-color: #9bf2c0;
+  }
+
   .btn--solver-winnable:hover:not(:disabled),
   .btn--hint-active:hover:not(:disabled) {
     background: rgba(44, 140, 88, 0.38);
@@ -1447,6 +1603,11 @@ body,
   .btn--hint-inconclusive:hover:not(:disabled) {
     background: rgba(234, 185, 72, 0.3);
     border-color: var(--gold);
+  }
+
+  .mode-seg__btn:not(.is-active):hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-light);
   }
 
   .wild-card:hover {
