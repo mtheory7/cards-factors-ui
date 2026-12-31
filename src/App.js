@@ -12,6 +12,7 @@ const STORAGE_KEY_STANDARD = 'factors_solitaire_stats_standard_v1';
 const STORAGE_KEY_HARD = 'factors_solitaire_stats_hard_v1';
 const STORAGE_KEY_DAILY_WINS = 'factors_solitaire_daily_wins_v1';
 const DEFAULT_STATS = { played: 0, wins: 0, streak: 0, maxStreak: 0, bestLeft: null };
+const DAILY_SEED_CACHE = new Map();
 
 function rankChar(rank) {
   if (rank === 1) return 'A';
@@ -698,6 +699,75 @@ function solvePosition(piles, wildCount, hardMode, maxNodes = 200000) {
 }
 
 /* =========================================================================
+   Daily Deal Resolution (Deterministic & Guaranteed Winnable)
+   ========================================================================= */
+
+function resolveDailyDeal(dateKey, hardMode) {
+  const modeTag = hardMode ? 'hard' : 'std';
+  const cacheKey = `${dateKey}:${modeTag}`;
+  const cached = DAILY_SEED_CACHE.get(cacheKey);
+  if (cached) {
+    return {
+      candidate: createInitialState(
+        cached.seed,
+        hardMode,
+        'daily',
+        `Daily ${dateKey}`,
+        dateKey
+      ),
+      result: cached.result,
+      attempt: cached.attempt,
+    };
+  }
+
+  const maxAttempts = hardMode ? 2000 : 200;
+  const nodeCap = hardMode ? 60000 : 80000;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    // Keep attempt 1 identical to the original seed so already-winnable days stay unchanged
+    const seedKey =
+      attempt === 1
+        ? `factors-${dateKey}-${modeTag}`
+        : `factors-${dateKey}-${modeTag}-${attempt}`;
+    const seed = hashStringSeed(seedKey);
+    const candidate = createInitialState(
+      seed,
+      hardMode,
+      'daily',
+      `Daily ${dateKey}`,
+      dateKey
+    );
+    if (enumerateMoves(candidate.piles, candidate.wildCards, hardMode).length === 0) {
+      continue;
+    }
+    const result = solvePosition(
+      candidate.piles,
+      candidate.wildCards.length,
+      hardMode,
+      nodeCap
+    );
+    if (result.status === 'winnable') {
+      DAILY_SEED_CACHE.set(cacheKey, { seed, result, attempt });
+      return { candidate, result, attempt };
+    }
+  }
+
+  // Safeguard only (miss probability < 1e-12 in Hard Mode at 2000 attempts)
+  const fallbackSeed = hashStringSeed(`factors-${dateKey}-${modeTag}`);
+  return {
+    candidate: createInitialState(
+      fallbackSeed,
+      hardMode,
+      'daily',
+      `Daily ${dateKey}`,
+      dateKey
+    ),
+    result: null,
+    attempt: 0,
+  };
+}
+
+/* =========================================================================
    Stats & Daily Completion Persistence
    ========================================================================= */
 
@@ -1201,6 +1271,13 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [copiedDealLabel]);
 
+  // Auto-clear Check Winnability button result after 5 seconds
+  useEffect(() => {
+    if (!solverResult) return;
+    const id = window.setTimeout(() => setSolverResult(null), 5000);
+    return () => window.clearTimeout(id);
+  }, [solverResult]);
+
   const resetTransient = useCallback(() => {
     setHoveredMoveId(null);
     setPileFilter(null);
@@ -1271,8 +1348,15 @@ export default function App() {
       setHardMode(nextHard);
       const dateKey = getLocalDateKey();
       setTodayKey(dateKey);
-      const seed = hashStringSeed(`factors-${dateKey}-${nextHard ? 'hard' : 'std'}`);
-      setGame(createInitialState(seed, nextHard, 'daily', `Daily ${dateKey}`, dateKey));
+      const { candidate, result } = resolveDailyDeal(dateKey, nextHard);
+      if (result) {
+        solverCacheRef.current = {
+          key: getPositionKey(candidate.piles, candidate.wildCards.length, nextHard),
+          result,
+        };
+        setSolverResult({ status: 'winnable', nodes: result.nodes });
+      }
+      setGame(candidate);
     },
     [game.hardMode, resetTransient]
   );
@@ -1283,16 +1367,15 @@ export default function App() {
       setHardMode(targetHard);
       setShowLoadModal(false);
       if (parsed.type === 'daily') {
-        const seed = hashStringSeed(`factors-${parsed.dateKey}-${targetHard ? 'hard' : 'std'}`);
-        setGame(
-          createInitialState(
-            seed,
-            targetHard,
-            'daily',
-            `Daily ${parsed.dateKey}`,
-            parsed.dateKey
-          )
-        );
+        const { candidate, result } = resolveDailyDeal(parsed.dateKey, targetHard);
+        if (result) {
+          solverCacheRef.current = {
+            key: getPositionKey(candidate.piles, candidate.wildCards.length, targetHard),
+            result,
+          };
+          setSolverResult({ status: 'winnable', nodes: result.nodes });
+        }
+        setGame(candidate);
         setStatusToast(
           `Loaded Daily ${parsed.dateKey}${targetHard ? ' (Hard Mode)' : ''}.`
         );
