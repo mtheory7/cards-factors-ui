@@ -1988,11 +1988,6 @@ export default function App() {
               <div className="moves-list" onMouseLeave={() => setHoveredMoveId(null)}>
                 {filteredMoves.map((move, idx) => {
                   const isHint = hintMoveId === move.id;
-                  const pileLabels = move.pileIndices.map((pi) => `P${pi + 1}`);
-                  if (move.wildsUsed > 0) {
-                    pileLabels.push(move.wildsUsed === 1 ? 'Wild' : `${move.wildsUsed}W`);
-                  }
-
                   return (
                     <button
                       key={`${game.seed}-${game.turn}-${move.id}-${move.cards.map((c) => c.id).join('')}`}
@@ -2026,8 +2021,8 @@ export default function App() {
                             <React.Fragment key={c.id}>
                               {ci > 0 && <span className="move-plus">+</span>}
                               <span className={`move-pill${isRedSuit(c.suit) ? ' is-red' : ''}`}>
-                                {c.char}
-                                {SUIT_SYMBOL[c.suit]}
+                                <span className="move-pill__rank">{c.char}</span>
+                                <span className="move-pill__suit">{SUIT_SYMBOL[c.suit]}</span>
                               </span>
                             </React.Fragment>
                           ))}
@@ -2037,22 +2032,21 @@ export default function App() {
                               <span
                                 className={`move-pill move-pill--wild${isRedSuit(wc.suit) ? ' is-red' : ''}`}
                               >
-                                {wc.char}
-                                {SUIT_SYMBOL[wc.suit]}
+                                <span className="move-pill__rank">{wc.char}</span>
+                                <span className="move-pill__suit">{SUIT_SYMBOL[wc.suit]}</span>
                               </span>
                             </React.Fragment>
                           ))}
                         </div>
-                        <div className="move-meta">
-                          <span>{pileLabels.join(' · ')}</span>
-                          {isHint && <span className="hint-chip">HINT</span>}
-                        </div>
                       </div>
-                      <span
-                        className={`move-tag move-tag--${move.tag.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}
-                      >
-                        {move.tag}
-                      </span>
+                      <div className="move-aside">
+                        {isHint && <span className="hint-chip">HINT</span>}
+                        <span
+                          className={`move-tag move-tag--${move.tag.toLowerCase().replace(/[^a-z0-9]/g, '-')}`}
+                        >
+                          {move.tag}
+                        </span>
+                      </div>
                     </button>
                   );
                 })}
