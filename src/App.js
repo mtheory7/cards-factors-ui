@@ -1187,6 +1187,7 @@ export default function App() {
 
   const isWon = remainingCards === 0;
   const isLost = !isWon && moves.length === 0;
+  const isDailyMode = game.dealType === 'daily';
   const isTodayDailySolved = solvedDailies[hardMode ? 'hard' : 'standard'].includes(todayKey);
   const isDealCopied = copiedDealLabel === game.dealLabel;
 
@@ -1343,11 +1344,12 @@ export default function App() {
   );
 
   const startDailyDeal = useCallback(
-    (nextHard = game.hardMode) => {
+    (nextHard = game.hardMode, dateKeyOverride = null) => {
       resetTransient();
       setHardMode(nextHard);
-      const dateKey = getLocalDateKey();
-      setTodayKey(dateKey);
+      const currentToday = getLocalDateKey();
+      setTodayKey(currentToday);
+      const dateKey = dateKeyOverride || currentToday;
       const { candidate, result } = resolveDailyDeal(dateKey, nextHard);
       if (result) {
         solverCacheRef.current = {
@@ -1443,13 +1445,23 @@ export default function App() {
 
   const handleToggleMode = useCallback(() => {
     const nextHard = !hardMode;
+    if (game.dealType === 'daily') {
+      const targetDateKey = game.dailyDateKey || getLocalDateKey();
+      startDailyDeal(nextHard, targetDateKey);
+      setStatusToast(
+        nextHard
+          ? `Hard Mode Daily ${targetDateKey}: 4s & 9s need 2 factors (1.44% winnable).`
+          : `Returned to Standard Daily ${targetDateKey}.`
+      );
+      return;
+    }
     startNewDeal(nextHard);
     setStatusToast(
       nextHard
         ? 'Hard Mode enabled: 4s & 9s need 2 factors (1.44% winnable).'
         : 'Returned to standard Factors rules.'
     );
-  }, [hardMode, startNewDeal]);
+  }, [hardMode, game.dealType, game.dailyDateKey, startDailyDeal, startNewDeal]);
 
   const handleCheckWinnability = useCallback(() => {
     if (isWon) {
@@ -1572,12 +1584,17 @@ export default function App() {
             <span>Winnable</span>
           </button>
           <button
-            className={`btn${isTodayDailySolved ? ' btn--daily-solved' : ''}`}
+            className={`btn${isDailyMode ? ' btn--daily-active' : ''}${isTodayDailySolved ? ' btn--daily-solved' : ''}`}
             onClick={() => startDailyDeal()}
+            aria-pressed={isDailyMode}
             title={
               isTodayDailySolved
                 ? `Today's ${hardMode ? 'Hard Mode ' : ''}Daily deal solved! Click to replay.`
-                : `Play today's ${hardMode ? 'Hard Mode ' : ''}Daily deal`
+                : isDailyMode && game.dailyDateKey && game.dailyDateKey !== todayKey
+                  ? `Daily mode active (${game.dailyDateKey}). Click to switch to today's ${hardMode ? 'Hard Mode ' : ''}Daily deal.`
+                  : isDailyMode
+                    ? `Daily mode active (${game.dailyDateKey || todayKey}). Click to restart today's ${hardMode ? 'Hard Mode ' : ''}Daily deal.`
+                    : `Play today's ${hardMode ? 'Hard Mode ' : ''}Daily deal`
             }
           >
             {isTodayDailySolved ? <IconCheck /> : <IconCalendar />}
