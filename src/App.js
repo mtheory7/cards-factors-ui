@@ -1153,7 +1153,10 @@ function RulesModal({ onClose, hardMode }) {
 
 export default function App() {
   const [hardMode, setHardMode] = useState(false);
-  const [game, setGame] = useState(() => createInitialState(randomSeed(), false, 'random'));
+  const [game, setGame] = useState(() => ({
+    ...createInitialState(randomSeed(), false, 'random'),
+    attemptId: 0,
+  }));
   const [hoveredMoveId, setHoveredMoveId] = useState(null);
   const [pileFilter, setPileFilter] = useState(null);
   const [solverResult, setSolverResult] = useState(null);
@@ -1163,11 +1166,21 @@ export default function App() {
   const [showLoadModal, setShowLoadModal] = useState(false);
   const [copiedDealLabel, setCopiedDealLabel] = useState(null);
   const [statusToast, setStatusToast] = useState(null);
-  const [stats, setStats] = useState(() => loadStats(false));
+
+  const statsByModeRef = useRef(null);
+  if (statsByModeRef.current === null) {
+    statsByModeRef.current = {
+      standard: loadStats(false),
+      hard: loadStats(true),
+    };
+  }
+  const [stats, setStats] = useState(() => statsByModeRef.current.standard);
   const [todayKey, setTodayKey] = useState(() => getLocalDateKey());
   const [solvedDailies, setSolvedDailies] = useState(() => loadSolvedDailies());
 
-  const recordedDealKeysRef = useRef(new Set());
+  const nextAttemptIdRef = useRef(1);
+  const recordedAttemptIdsRef = useRef(new Set());
+  const latestGameRef = useRef({ game, isWon: false, isLost: false });
   const solverCacheRef = useRef({ key: null, result: null });
 
   const moves = useMemo(
@@ -1201,10 +1214,54 @@ export default function App() {
     return null;
   }, [hoveredMoveId, moves]);
 
+  const makeAttempt = useCallback(
+    (state) => ({
+      ...state,
+      attemptId: nextAttemptIdRef.current++,
+    }),
+    []
+  );
+
+  const recordOutcome = useCallback((targetGame, outcome, shouldSyncStats = true) => {
+    if (recordedAttemptIdsRef.current.has(targetGame.attemptId)) return;
+    recordedAttemptIdsRef.current.add(targetGame.attemptId);
+
+    const isWin = outcome === 'win';
+    const rem = targetGame.piles.reduce((sum, p) => sum + p.length, 0);
+    const modeKey = targetGame.hardMode ? 'hard' : 'standard';
+    const prev = statsByModeRef.current[modeKey];
+    const next = {
+      played: prev.played + 1,
+      wins: prev.wins + (isWin ? 1 : 0),
+      streak: isWin ? prev.streak + 1 : 0,
+      maxStreak: isWin ? Math.max(prev.maxStreak, prev.streak + 1) : prev.maxStreak,
+      bestLeft: prev.bestLeft === null ? rem : Math.min(prev.bestLeft, rem),
+    };
+    statsByModeRef.current[modeKey] = next;
+    saveStats(targetGame.hardMode, next);
+
+    if (shouldSyncStats) {
+      setStats(next);
+    }
+  }, []);
+
+  const abandonCurrentGameIfStarted = useCallback(
+    (nextHard = game.hardMode) => {
+      if (isWon || isLost || game.turn === 0) return;
+      recordOutcome(game, 'loss', game.hardMode === nextHard);
+    },
+    [game, isWon, isLost, recordOutcome]
+  );
+
   // Load matching stats whenever mode switches
   useEffect(() => {
-    setStats(loadStats(hardMode));
+    setStats(statsByModeRef.current[hardMode ? 'hard' : 'standard']);
   }, [hardMode]);
+
+  // Keep latest game snapshot fresh for pagehide teardown
+  useEffect(() => {
+    latestGameRef.current = { game, isWon, isLost };
+  }, [game, isWon, isLost]);
 
   // Keep today's date fresh if tab stays open past midnight
   useEffect(() => {
@@ -1222,25 +1279,24 @@ export default function App() {
     };
   }, []);
 
-  // Record finished deal outcome once per unique (mode, seed, dealType)
+  // Record finished deal outcome once per game attempt
   useEffect(() => {
     if (!isWon && !isLost) return;
-    const key = `${game.hardMode ? 'H' : 'S'}:${game.dealType}:${game.seed}`;
-    if (recordedDealKeysRef.current.has(key)) return;
-    recordedDealKeysRef.current.add(key);
+    recordOutcome(game, isWon ? 'win' : 'loss', game.hardMode === hardMode);
+  }, [isWon, isLost, game, hardMode, recordOutcome]);
 
-    setStats((prev) => {
-      const next = {
-        played: prev.played + 1,
-        wins: prev.wins + (isWon ? 1 : 0),
-        streak: isWon ? prev.streak + 1 : 0,
-        maxStreak: isWon ? Math.max(prev.maxStreak, prev.streak + 1) : prev.maxStreak,
-        bestLeft: prev.bestLeft === null ? remainingCards : Math.min(prev.bestLeft, remainingCards),
-      };
-      saveStats(game.hardMode, next);
-      return next;
-    });
-  }, [isWon, isLost, game.hardMode, game.dealType, game.seed, remainingCards]);
+  // Count half-played games as a loss on tab close or page refresh
+  useEffect(() => {
+    const onPageHide = (e) => {
+      if (e.persisted) return;
+      const { game: currentGame, isWon: won, isLost: lost } = latestGameRef.current;
+      if (!won && !lost && currentGame.turn > 0) {
+        recordOutcome(currentGame, 'loss', false);
+      }
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
+  }, [recordOutcome]);
 
   // Persist solved daily deals separately per mode
   useEffect(() => {
@@ -1300,15 +1356,17 @@ export default function App() {
 
   const startNewDeal = useCallback(
     (nextHard = game.hardMode) => {
+      abandonCurrentGameIfStarted(nextHard);
       resetTransient();
       setHardMode(nextHard);
-      setGame(createInitialState(randomSeed(), nextHard, 'random'));
+      setGame(makeAttempt(createInitialState(randomSeed(), nextHard, 'random')));
     },
-    [game.hardMode, resetTransient]
+    [game.hardMode, abandonCurrentGameIfStarted, resetTransient, makeAttempt]
   );
 
   const startWinnableDeal = useCallback(
     (nextHard = game.hardMode) => {
+      abandonCurrentGameIfStarted(nextHard);
       resetTransient();
       setHardMode(nextHard);
       const maxAttempts = nextHard ? 500 : 80;
@@ -1324,27 +1382,30 @@ export default function App() {
             key: getPositionKey(candidate.piles, candidate.wildCards.length, nextHard),
             result,
           };
-          setGame({
-            ...candidate,
-            lastNotice: `Verified winnable deal found (${attempt} ${attempt === 1 ? 'try' : 'tries'}).`,
-          });
+          setGame(
+            makeAttempt({
+              ...candidate,
+              lastNotice: `Verified winnable deal found (${attempt} ${attempt === 1 ? 'try' : 'tries'}).`,
+            })
+          );
           setSolverResult({ status: 'winnable', nodes: result.nodes });
           return;
         }
       }
 
-      setGame(createInitialState(randomSeed(), nextHard, 'random'));
+      setGame(makeAttempt(createInitialState(randomSeed(), nextHard, 'random')));
       setStatusToast(
         nextHard
           ? 'No winnable Hard Mode deal hit within 500 tries — dealt a random board.'
           : 'Dealt a fresh random board.'
       );
     },
-    [game.hardMode, resetTransient]
+    [game.hardMode, abandonCurrentGameIfStarted, resetTransient, makeAttempt]
   );
 
   const startDailyDeal = useCallback(
     (nextHard = game.hardMode, dateKeyOverride = null) => {
+      abandonCurrentGameIfStarted(nextHard);
       resetTransient();
       setHardMode(nextHard);
       const currentToday = getLocalDateKey();
@@ -1358,13 +1419,14 @@ export default function App() {
         };
         setSolverResult({ status: 'winnable', nodes: result.nodes });
       }
-      setGame(candidate);
+      setGame(makeAttempt(candidate));
     },
-    [game.hardMode, resetTransient]
+    [game.hardMode, abandonCurrentGameIfStarted, resetTransient, makeAttempt]
   );
 
   const handleLoadDeal = useCallback(
     (parsed, targetHard) => {
+      abandonCurrentGameIfStarted(targetHard);
       resetTransient();
       setHardMode(targetHard);
       setShowLoadModal(false);
@@ -1377,16 +1439,18 @@ export default function App() {
           };
           setSolverResult({ status: 'winnable', nodes: result.nodes });
         }
-        setGame(candidate);
+        setGame(makeAttempt(candidate));
         setStatusToast(
           `Loaded Daily ${parsed.dateKey}${targetHard ? ' (Hard Mode)' : ''}.`
         );
         return;
       }
-      setGame(createInitialState(parsed.seed, targetHard, 'custom', parsed.label, null));
+      setGame(
+        makeAttempt(createInitialState(parsed.seed, targetHard, 'custom', parsed.label, null))
+      );
       setStatusToast(`Loaded deal ${parsed.label}${targetHard ? ' (Hard Mode)' : ''}.`);
     },
-    [resetTransient]
+    [abandonCurrentGameIfStarted, resetTransient, makeAttempt]
   );
 
   const handleCopyDealCode = useCallback(async () => {
@@ -1406,17 +1470,20 @@ export default function App() {
   }, [game.dealLabel]);
 
   const restartCurrentDeal = useCallback(() => {
+    abandonCurrentGameIfStarted(game.hardMode);
     resetTransient();
-    setGame((prev) =>
-      createInitialState(
-        prev.seed,
-        prev.hardMode,
-        prev.dealType,
-        prev.dealLabel,
-        prev.dailyDateKey
+    setGame(
+      makeAttempt(
+        createInitialState(
+          game.seed,
+          game.hardMode,
+          game.dealType,
+          game.dealLabel,
+          game.dailyDateKey
+        )
       )
     );
-  }, [resetTransient]);
+  }, [game, abandonCurrentGameIfStarted, resetTransient, makeAttempt]);
 
   const handlePlayMove = useCallback(
     (move) => {
@@ -1988,6 +2055,7 @@ export default function App() {
               <div className="moves-list" onMouseLeave={() => setHoveredMoveId(null)}>
                 {filteredMoves.map((move, idx) => {
                   const isHint = hintMoveId === move.id;
+
                   return (
                     <button
                       key={`${game.seed}-${game.turn}-${move.id}-${move.cards.map((c) => c.id).join('')}`}

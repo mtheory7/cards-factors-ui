@@ -193,6 +193,20 @@ body,
   box-shadow: 0 0 0 1px rgba(110, 224, 159, 0.25);
 }
 
+.btn--daily-active {
+  background: rgba(234, 185, 72, 0.22);
+  border-color: var(--gold);
+  color: var(--gold-soft);
+  box-shadow: 0 0 0 1px rgba(234, 185, 72, 0.35);
+}
+
+.btn--daily-active.btn--daily-solved {
+  background: rgba(46, 160, 98, 0.5);
+  border-color: var(--good);
+  color: #c8ffe0;
+  box-shadow: 0 0 0 1.5px rgba(234, 185, 72, 0.72), 0 0 0 3px rgba(110, 224, 159, 0.22);
+}
+
 .toast-banner {
   margin-bottom: 8px;
   padding: 6px 10px;
@@ -1593,6 +1607,16 @@ body,
 
   .btn--daily-solved:hover:not(:disabled) {
     background: rgba(46, 160, 98, 0.56);
+    border-color: #9bf2c0;
+  }
+
+  .btn--daily-active:hover:not(:disabled) {
+    background: rgba(234, 185, 72, 0.34);
+    border-color: var(--gold-soft);
+  }
+
+  .btn--daily-active.btn--daily-solved:hover:not(:disabled) {
+    background: rgba(46, 160, 98, 0.62);
     border-color: #9bf2c0;
   }
 
